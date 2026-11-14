@@ -2,7 +2,29 @@
 
 使用 **Godot 4.7.2 stable / GDScript** 制作的 Game Off 2026 参赛项目。
 当前方向为 **3D 第一人称自动奔跑 + 太刀斩击**。玩家固定横向位置、无法换道，迎击四条敌人跑道与三条仅供飞行怪使用的天空道；包含四档速度、振刀加速、慢动作轨迹斩击和关键部位体素切断。
-电脑版 **v0.14.5** 将刀刃攻击提示改为有高亮核心和柔和外晕的辉光点，颜色随皮肤和出剑手变化。[Windows 试玩包](builds/Slay-the-highway-v0.14.5-Windows.zip)
+当前 **v0.14.16** 的「斬」字在长斩单次切除达到 230 格时触发，每次进入斩击模式最多一次。[Windows 试玩包](builds/Slay-the-highway-v0.14.16-Windows.zip)
+
+历史 **v0.14.15** 加强「斬」字的冲入与停留。重做新手教程，用实际刀鞘红灯、动作验收和连贯实练引导轻击、长斩、弹反与速度管理。[Windows 试玩包](builds/Slay-the-highway-v0.14.15-Windows.zip)
+
+历史 **v0.14.14** 的「斬」字在长斩单次切块跳字达到 130 时触发，每次进入斩击模式最多一次。设置新增日语和韩语。[Windows 试玩包](builds/Slay-the-highway-v0.14.14-Windows.zip)
+
+历史 **v0.14.13** 重做长斩自适应慢放的「斬」字。白色笔刷从右上冲入，在倾斜的透视平面上推至画面前景，再收势淡出。[Windows 试玩包](builds/Slay-the-highway-v0.14.13-Windows.zip)
+
+历史 **v0.14.12** 默认开启长斩自适应慢放。设置关闭时提示卡顿风险，实战触发时在右上角弹出笔刷「斬」字。[Windows 试玩包](builds/Slay-the-highway-v0.14.12-Windows.zip)
+
+历史 **v0.14.11** 掏空部分重型单位和霓虹四人 Boss 小队的内部，保留完整模型外观并加固空腔周围的非弱点体素。[Windows 试玩包](builds/Slay-the-highway-v0.14.11-Windows.zip)
+
+历史 **v0.14.10** 将长斩自适应慢放放入设置，默认关闭。可从标题页或暂停菜单开启。[Windows 试玩包](builds/Slay-the-highway-v0.14.10-Windows.zip)
+
+历史 **v0.14.9** 加入长斩自适应慢放以及等待结算时的刀柄跟随。[Windows 试玩包](builds/Slay-the-highway-v0.14.9-Windows.zip)
+
+历史 **v0.14.8** 提前更新真实命中的斩切计数、准备受损网格和断块，并减少路段和 Boss 吊装通道刷新成本。[Windows 试玩包](builds/Slay-the-highway-v0.14.8-Windows.zip)
+
+历史 **v0.14.7** 将多目标选格、结构连通与网格准备分给后台线程，按原顺序提交真实切口，显著削减多目标长帧。[Windows 性能候选包](builds/Slay-the-highway-v0.14.7-Windows.zip)
+
+历史 **v0.14.6** 先优化了多目标切割的筛选、连通和网格重建，固定刀路的 CPU 时间有所下降，实测仍有长帧。[Windows 性能候选包](builds/Slay-the-highway-v0.14.6-Windows.zip)
+
+历史 **v0.14.5** 将刀刃攻击提示改为有高亮核心和柔和外晕的辉光点，颜色随皮肤和出剑手变化。[Windows 试玩包](builds/Slay-the-highway-v0.14.5-Windows.zip)
 
 历史 **v0.14.4** 重做刀刃攻击提示。沿刀刃展开的尖光带用深色细边提高对比，并随皮肤换色。[Windows 试玩包](builds/Slay-the-highway-v0.14.4-Windows.zip)
 

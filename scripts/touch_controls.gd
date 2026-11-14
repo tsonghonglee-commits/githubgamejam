@@ -10,7 +10,6 @@ const AMBER := Color(1.0, 0.61, 0.27)
 var game: Node
 var enabled := false
 var touches: Dictionary = {}
-var _font: Font
 
 
 func configure(owner_game: Node, active: bool) -> void:
@@ -19,7 +18,6 @@ func configure(owner_game: Node, active: bool) -> void:
 	visible = enabled
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_font = ThemeDB.fallback_font
 
 
 func _process(_delta: float) -> void:
@@ -152,9 +150,10 @@ func release_all() -> void:
 
 
 func _draw() -> void:
-	if not enabled or _font == null or game.state != "playing":
+	if not enabled or game.state != "playing":
 		return
 	draw_set_transform(Vector2.ZERO, 0.0, size / REFERENCE_SIZE)
+	var font := Locale.ui_font(Locale.current)
 	var family: String = game.weapon_combat.family
 	var labels := {"boost": "提速", "attack": "普攻", "parry": "振刀", "blade": "按住斩击", "pause": "暂停"}
 	var actions := ["boost", "parry", "attack", "blade", "pause"]
@@ -179,18 +178,18 @@ func _draw() -> void:
 		draw_style_box(_button_style(accent, pressed), rectangle)
 		var label: String = Locale.text(labels[action])
 		var font_size: int = 23 if action != "pause" else 19
-		var label_width := _font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+		var label_width := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
 		if label_width > rectangle.size.x - 18.0:
 			font_size = maxi(11, floori(font_size * (rectangle.size.x - 18.0) / label_width))
-			label_width = _font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
-		draw_string(_font, rectangle.get_center() + Vector2(-label_width * 0.5, 8), label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Color(0.94, 1, 1))
+			label_width = font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+		draw_string(font, rectangle.get_center() + Vector2(-label_width * 0.5, 8), label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Color(0.94, 1, 1))
 		var button_hint := blade_hint if action == "blade" else ("持续按住" if action == "boost" else "")
 		if not button_hint.is_empty():
 			var localized_hint := Locale.text(button_hint)
-			var hint_width := minf(rectangle.size.x - 16.0, _font.get_string_size(localized_hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x)
-			draw_string(_font, rectangle.get_center() + Vector2(-hint_width * 0.5, 32), localized_hint, HORIZONTAL_ALIGNMENT_LEFT, hint_width, 13, Color(accent, 0.85))
+			var hint_width := minf(rectangle.size.x - 16.0, font.get_string_size(localized_hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x)
+			draw_string(font, rectangle.get_center() + Vector2(-hint_width * 0.5, 32), localized_hint, HORIZONTAL_ALIGNMENT_LEFT, hint_width, 13, Color(accent, 0.85))
 	var safe := _safe_reference_rect()
-	draw_string(_font, Vector2(500, safe.end.y - 20), Locale.text(hint), HORIZONTAL_ALIGNMENT_LEFT, safe.end.x - 685.0, 14, Color(CYAN, 0.7))
+	draw_string(font, Vector2(500, safe.end.y - 20), Locale.text(hint), HORIZONTAL_ALIGNMENT_LEFT, safe.end.x - 685.0, 14, Color(CYAN, 0.7))
 	draw_set_transform(Vector2.ZERO)
 
 

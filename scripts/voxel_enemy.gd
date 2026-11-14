@@ -24,6 +24,27 @@ class DepthColumnBatch extends RefCounted:
 			maximum = maximum.max(screen)
 		return Rect2(minimum, maximum - minimum).grow(1.0).intersects(cut_bounds)
 
+class BodyCellBlock extends RefCounted:
+	var part: int
+	var bounds: AABB
+	var indices := PackedInt32Array()
+
+	func overlaps(camera: Camera3D, pose: Transform3D, path_test: DebrisScript.CutPathTest) -> bool:
+		if indices.size() < 24:
+			return true
+		var minimum := Vector2(INF, INF)
+		var maximum := Vector2(-INF, -INF)
+		for corner in range(8):
+			var world_point := pose * bounds.get_endpoint(corner)
+			if camera.is_position_behind(world_point):
+				return true
+			var screen := camera.unproject_position(world_point)
+			if not screen.is_finite():
+				return true
+			minimum = minimum.min(screen)
+			maximum = maximum.max(screen)
+		return path_test.overlaps(Rect2(minimum, maximum - minimum).grow(1.0))
+
 class SeriesOcclusionWork extends RefCounted:
 	class Chunk extends RefCounted:
 		var begin := 0
@@ -174,6 +195,174 @@ class SeriesOcclusionWork extends RefCounted:
 		return false
 
 
+class CutProjection extends RefCounted:
+	var camera_transform: Transform3D
+	var projection: Projection
+	var origin: Vector3
+	var forward: Vector3
+	var near: float
+	var viewport_size: Vector2
+
+	func _init(camera: Camera3D) -> void:
+		camera_transform = camera.get_camera_transform()
+		projection = camera.get_camera_projection()
+		origin = camera.global_position
+		forward = -camera.global_basis.z.normalized()
+		near = camera.near
+		viewport_size = camera.get_viewport().get_visible_rect().size
+
+	func matches(camera: Camera3D) -> bool:
+		return camera_transform == camera.get_camera_transform() and projection == camera.get_camera_projection() and origin == camera.global_position and forward == -camera.global_basis.z.normalized() and near == camera.near and viewport_size == camera.get_viewport().get_visible_rect().size
+
+	func is_behind(world_point: Vector3) -> bool:
+		return forward.dot(world_point - origin) < near
+
+	func unproject(world_point: Vector3) -> Vector2:
+		# Mirror Camera3D::unproject_position, including native float32
+		# transform and perspective division before viewport normalization.
+		var local := world_point * camera_transform
+		var clip := projection * Vector4(local.x, local.y, local.z, 1.0)
+		if clip.w == 0.0:
+			return Vector2.ZERO
+		var normal := Vector3(clip.x, clip.y, clip.z) / clip.w
+		return Vector2((normal.x * 0.5 + 0.5) * viewport_size.x, (-normal.y * 0.5 + 0.5) * viewport_size.y)
+
+	func project_bounds(pose: Transform3D, bounds: AABB) -> Rect2:
+		var minimum := Vector2(INF, INF)
+		var maximum := Vector2(-INF, -INF)
+		for corner in range(8):
+			var point := pose * bounds.get_endpoint(corner)
+			if is_behind(point):
+				return Rect2()
+			var screen := unproject(point)
+			if not screen.is_finite():
+				return Rect2()
+			minimum = minimum.min(screen)
+			maximum = maximum.max(screen)
+		return Rect2(minimum, maximum - minimum).grow(1.0)
+
+
+class BodyCutWork extends RefCounted:
+	class ColumnRange extends RefCounted:
+		var begin: int
+		var end: int
+		var indices: PackedInt32Array
+
+	var stroke := Vector2.ZERO
+	var camera_origin: Vector3
+	var cut_indices := PackedInt32Array()
+	var voxels: PackedByteArray
+	var part_poses: Array[Transform3D]
+	var _aim_point: Vector3
+	var _rig_x: Vector3
+	var _root_pose: Transform3D
+	var _projection: CutProjection
+	var _path: DebrisScript.CutPathTest
+	var _band_squared: float
+	var _depth_budget: int
+	var _cell_points: PackedVector3Array
+	var _blocks: Array[BodyCellBlock]
+	var _batches: Array[DepthColumnBatch]
+	var _occlusion: SeriesOcclusionWork
+	var _fine: bool
+	var _column_ranges: Array[ColumnRange] = []
+	var _shard_count := 1
+	var _shards_remaining := 0
+	var _shards_lock := Mutex.new()
+
+	func matches_pose(actor: VoxelEnemy, camera: Camera3D) -> bool:
+		if _root_pose != actor.global_transform or not _projection.matches(camera) or _aim_point != actor.get_aim_point() or _rig_x != actor._rig.global_basis.x:
+			return false
+		for part in range(part_poses.size()):
+			if part_poses[part] != _root_pose * actor._part_pose(part):
+				return false
+		return true
+
+	func calculate() -> void:
+		if _fine:
+			_select_fine()
+		else:
+			cut_indices = _select_coarse(0, _batches.size())
+
+	func prepare_shards(max_shards: int) -> int:
+		if _fine or _occlusion == null or _batches.size() < 8 or max_shards < 2:
+			return 1
+		# Nearby authored batches can share the same narrow screen band. Split
+		# them across workers, then combine results in original batch order.
+		var range_size := clampi(_batches.size() / (max_shards * 4), 1, 8)
+		for begin in range(0, _batches.size(), range_size):
+			var column_range := ColumnRange.new()
+			column_range.begin = begin
+			column_range.end = mini(begin + range_size, _batches.size())
+			_column_ranges.append(column_range)
+		_shard_count = mini(max_shards, _column_ranges.size())
+		_shards_remaining = _shard_count
+		return _shard_count
+
+	func calculate_shard(index: int) -> bool:
+		if _shard_count == 1:
+			calculate()
+			return true
+		for range_index in range(index, _column_ranges.size(), _shard_count):
+			var column_range := _column_ranges[range_index]
+			column_range.indices = _select_coarse(column_range.begin, column_range.end)
+		_shards_lock.lock()
+		_shards_remaining -= 1
+		var complete := _shards_remaining == 0
+		_shards_lock.unlock()
+		# Each shard published its result before taking the counter lock. The
+		# final worker can join in source order and continue into topology.
+		if complete:
+			for result in _column_ranges:
+				cut_indices.append_array(result.indices)
+		return complete
+
+	func _select_fine() -> void:
+		for block in _blocks:
+			var pose := part_poses[block.part]
+			if block.indices.size() >= 24:
+				var bounds := _projection.project_bounds(pose, block.bounds)
+				if bounds.has_area() and not _path.overlaps(bounds):
+					continue
+			for index in block.indices:
+				if voxels[index] == 0:
+					continue
+				var point := pose * _cell_points[index]
+				if not _projection.is_behind(point) and _path.contains(_projection.unproject(point), _band_squared):
+					cut_indices.append(index)
+		# Consumers require live list order, not spatial block traversal order.
+		cut_indices.sort()
+
+	func _select_coarse(begin_batch: int, end_batch: int) -> PackedInt32Array:
+		var selected := PackedInt32Array()
+		for batch_index in range(begin_batch, end_batch):
+			var batch := _batches[batch_index]
+			var pose := part_poses[batch.part]
+			if batch.columns.size() >= 8:
+				var bounds := _projection.project_bounds(pose, batch.bounds)
+				if bounds.has_area() and not bounds.intersects(_path.coverage):
+					continue
+			for column in batch.columns:
+				var ascending := pose.basis.z.dot(camera_origin - pose * _cell_points[column[column.size() / 2]]) < 0.0
+				var remaining := _depth_budget
+				for offset in range(column.size()):
+					var index := column[offset if ascending else column.size() - 1 - offset]
+					if voxels[index] == 0:
+						continue
+					var point := pose * _cell_points[index]
+					if _projection.is_behind(point):
+						continue
+					if not _path.contains(_projection.unproject(point), _band_squared):
+						break
+					if _occlusion != null and _occlusion._occluded(index, point):
+						continue
+					selected.append(index)
+					remaining -= 1
+					if remaining <= 0:
+						break
+		return selected
+
+
 signal severed(enemy: Node3D, world_point: Vector3, removed_count: int)
 signal damaged(enemy: Node3D, world_point: Vector3, removed_count: int)
 
@@ -185,12 +374,17 @@ const SeriesScript = preload("res://scripts/series_archetypes.gd")
 const SERIES_ID := "SERIES_01"
 const SERIES_LABEL := "第一系列"
 const PART_COUNT := 10
+const HOLLOW_VOXEL_TARGETS := {
+	"boss_carrier":26999, "empire_dreadnought":26999, "sea_leviathan":26999,
+	"cyber_captain":12499, "cyber_flanker":12499, "cyber_suppressor":12499, "cyber_spotter":12499,
+}
 const FULL_MESH_MASK := (1 << PART_COUNT)-1
 const HEAD_TAG := 1
 const CORE_TAG := 2
 const ANCHOR_TAG := 4
 const BOSS_LEFT_REACTOR_TAG := 8
 const BOSS_RIGHT_REACTOR_TAG := 16
+enum { MESH_QUEUE_EMPTY, MESH_WAITING, MESH_PROGRESS }
 const ENTRY_MATERIAL_DIVISOR := 4
 const BOSS_REACTOR_POINTS: Array[Vector3] = [Vector3(-1.08,3.04,-0.65),Vector3(1.08,3.04,-0.65)]
 const DIRECTIONS: Array[Vector3i] = [
@@ -226,9 +420,14 @@ var cut_count := 0
 var _dimensions := Vector3i(15, 27, 8)
 var _cell := 0.1
 var _voxels := PackedByteArray()
+var _material_revision := 0
+var _reinforced_cells := PackedByteArray()
+var _hollow_intact_parts := 0
+var _reinforced_wear: Dictionary = {}
 var _tags := PackedByteArray()
 var _series_authored_parts := PackedByteArray()
 var _series_integrity: Dictionary = {}
+var _series_support_witnesses := PackedInt32Array()
 var _series_palette: Array[Color] = []
 var _live_indices := PackedInt32Array()
 var _part_ids := PackedByteArray()
@@ -243,6 +442,11 @@ var _mesh_dirty_slices: Array[Dictionary] = []
 var _mesh_slice_ready := false
 var _mesh_shared_slice_mask := 0
 var _mesh_full_dirty_mask := 0
+var _budgeted_mesh_update := false
+var _body_mesh_jobs: Array[BodyMeshJob] = []
+var _detached_mesh_owners: Array[VoxelDebris] = []
+var _body_mesh_job_mask := 0
+var _pending_body_bounds: Array[AABB] = []
 var _last_rebuilt_slices := 0
 var _last_reused_slices := 0
 var _next_mesh_mask := FULL_MESH_MASK
@@ -275,12 +479,14 @@ var _strike_from_side := 1.0
 var _expansion_glows: Array[MeshInstance3D] = []
 var _depth_columns: Dictionary = {}
 var _depth_column_batches: Array[DepthColumnBatch] = []
+var _body_cell_blocks: Array[BodyCellBlock] = []
 var _walk_distance := 0.0
 var _walk_last_age := 0.0
 var _walk_weight := 1.0
 var _hand_cache: Dictionary = {}
 var _hand_candidates: Array[PackedInt32Array] = []
 var _single_connected_body := false
+var _prepared_carrier_mesh: CarrierMeshPlan
 var _emitter_cache: Dictionary = {}
 var _ranged_hold_initialized := false
 var _ranged_seen_front_target := false
@@ -337,6 +543,9 @@ static func _model_template_key(kind: String, variant: int) -> String:
 
 
 func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
+	_discard_body_mesh_jobs()
+	_material_revision += 1
+	_reinforced_wear.clear()
 	_restore_entry_visibility()
 	_hand_cache.clear()
 	_emitter_cache.clear()
@@ -353,6 +562,7 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 	set_meta("enemy_series",SERIES_ID)
 	set_meta("enemy_series_label",SERIES_LABEL)
 	_series_integrity = {}
+	_series_support_witnesses = PackedInt32Array()
 	for key in ["series_attack_variant","series_feint","series_shield_open","series_burrow","series_entry_authored","series_pose_from_rig","series_pose_from_parts","series_pose_handoff_started"]:
 		if has_meta(key): remove_meta(key)
 	_series_palette = SeriesScript.palette(kind) if SeriesScript.supports(kind) else PALETTE
@@ -381,6 +591,7 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 	var cached := _body_templates.has(template_key)
 	_initial_meshes.clear()
 	_initial_mesh_cell_counts = PackedInt32Array()
+	_mesh_cell_counts = PackedInt32Array()
 	_next_mesh_mask = FULL_MESH_MASK
 	_mesh_slice_indices = []
 	_mesh_slice_arrays = []
@@ -393,6 +604,8 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 		# Only occupancy and the compacted live list are writable per actor.
 		# Authored tags, poses, neighbours and columns are never changed by cuts.
 		_voxels = template.voxels.duplicate()
+		_reinforced_cells = template.get("reinforced_cells",PackedByteArray())
+		_hollow_intact_parts = int(template.get("hollow_intact_parts",0))
 		_tags = template.tags
 		_live_indices = template.live.duplicate()
 		_part_ids = template.parts
@@ -401,6 +614,7 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 		_hand_candidates = template.hands
 		_depth_columns = template.get("columns",{})
 		_depth_column_batches = template.column_batches
+		_body_cell_blocks = template.body_cell_blocks
 		_core_point = template.core
 		_initial_meshes = template.meshes.duplicate()
 		_initial_mesh_cell_counts = template.mesh_cell_counts
@@ -425,7 +639,9 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 	_single_connected_body = bool(_body_templates[template_key].get("single_body",false))
 	_build_reactor_marker()
 	_configured = true
-	if SeriesScript.supports(kind): _series_integrity = _body_templates[template_key].series_integrity.duplicate(true)
+	if SeriesScript.supports(kind):
+		_series_integrity = _body_templates[template_key].series_integrity.duplicate(true)
+		_series_support_witnesses = _body_templates[template_key].series_support_witnesses
 	if kind == "boss_carrier":
 		var template: Dictionary = _body_templates[template_key]
 		_carrier_hangers_connected = template.carrier_hangers.duplicate()
@@ -483,6 +699,8 @@ func _build_voxel_data() -> void:
 	# Reconfiguration may follow a cached model. Rebind authored data before
 	# building instead of writing through references held by the template.
 	_voxels = PackedByteArray()
+	_reinforced_cells = PackedByteArray()
+	_hollow_intact_parts = 0
 	_tags = PackedByteArray()
 	_live_indices = PackedInt32Array()
 	_part_ids = PackedByteArray()
@@ -499,6 +717,7 @@ func _build_voxel_data() -> void:
 	var armored_series: bool = new_series and bool(SeriesScript.info(enemy_kind).armored)
 	if new_series: _part_ids = _series_authored_parts
 	else: _part_ids.resize(_voxels.size())
+	var hollow_target := int(HOLLOW_VOXEL_TARGETS.get(enemy_kind,0))
 	_cell_points.resize(_voxels.size())
 	for index in range(_voxels.size()):
 		if fine_grid and _voxels[index] == 0:
@@ -508,15 +727,152 @@ func _build_voxel_data() -> void:
 		_cell_points[index] = _point(coordinate.x, coordinate.y, coordinate.z)
 		if _voxels[index] != 0:
 			_live_indices.append(index)
-			if enemy_kind in ["tank","boss","shield_drone","boss_carrier"] or armored_series:
-				var key := coordinate.x+coordinate.y*_dimensions.x
-				if enemy_kind == "boss_carrier" or new_series: key += int(_part_ids[index])*_dimensions.x*_dimensions.y
-				if not _depth_columns.has(key): _depth_columns[key] = PackedInt32Array()
-				_depth_columns[key].append(index)
-	if _uses_fine_grid():
+	if hollow_target > 0:
 		_cache_fine_neighbors()
+		_carve_hollow_interior(hollow_target)
+	elif fine_grid:
+		_cache_fine_neighbors()
+	if enemy_kind in ["tank","boss","shield_drone","boss_carrier"] or armored_series:
+		var plane := _dimensions.x*_dimensions.y
+		for index in _live_indices:
+			var key := index%plane
+			if enemy_kind == "boss_carrier" or new_series: key += int(_part_ids[index])*plane
+			if not _depth_columns.has(key): _depth_columns[key] = PackedInt32Array()
+			_depth_columns[key].append(index)
 	_index_hand_candidates()
 	_build_depth_column_batches()
+	_body_cell_blocks = []
+	if fine_grid and _depth_columns.is_empty():
+		_build_body_cell_blocks()
+
+
+func _carve_hollow_interior(target: int) -> void:
+	var depths := PackedByteArray()
+	depths.resize(_voxels.size())
+	var pending := PackedInt32Array()
+	var layout: Dictionary = SeriesScript.integrity_layout(enemy_kind) if SeriesScript.supports(enemy_kind) else {}
+	var protected_by_part: Array[Array] = []
+	for part in range(PART_COUNT): protected_by_part.append([])
+	for support: Dictionary in layout.get("supports",[]):
+		if support.has("load_bounds"):
+			protected_by_part[int(support.part)].append(AABB(support.load_bounds))
+	for emitter: Dictionary in layout.get("emitters",[]):
+		var extent := Vector3.ONE * float(emitter.radius)
+		protected_by_part[int(emitter.part)].append(AABB(Vector3(emitter.point)-extent,extent*2.0))
+	# All existing per-part faces stay occupied, including hidden mating
+	# faces that may be exposed when neighboring parts rotate independently.
+	for index in _live_indices:
+		var part: int = _part_ids[index]
+		var locked := _tags[index] != 0 or (enemy_kind == "boss_carrier" and _voxels[index] == 10)
+		for box: AABB in protected_by_part[part]:
+			if box.has_point(_cell_points[index]):
+				locked = true
+				break
+		for side in range(6):
+			var neighbor := _fine_neighbors[index*6+side]
+			if neighbor < 0 or _voxels[neighbor] == 0 or _part_ids[neighbor] != part:
+				locked = true
+				break
+		if locked:
+			depths[index] = 1
+			pending.append(index)
+	var front := 0
+	while front < pending.size():
+		var index := pending[front]
+		front += 1
+		for side in range(6):
+			var neighbor := _fine_neighbors[index*6+side]
+			if neighbor >= 0 and _voxels[neighbor] != 0 and depths[neighbor] == 0:
+				depths[neighbor] = depths[index]+1
+				pending.append(neighbor)
+	var carved := PackedInt32Array()
+	var kept := _live_indices.size()
+	for radius in [1,2]:
+		if kept <= target: break
+		var proof := HollowConnectivity.new(_dimensions,radius)
+		# Remove deep material first so broad cavities replace scattered holes.
+		for offset in range(pending.size()-1,-1,-1):
+			var index := pending[offset]
+			if depths[index] == 1 or kept <= target: break
+			if _voxels[index] == 0 or not proof.can_remove(_voxels,index,_coords(index)):
+				continue
+			_voxels[index] = 0
+			carved.append(index)
+			kept -= 1
+	var retained := PackedInt32Array()
+	for index in _live_indices:
+		if _voxels[index] != 0: retained.append(index)
+	_live_indices = retained
+	_reinforced_cells.resize(_voxels.size())
+	for index in carved:
+		_hollow_intact_parts |= 1 << _part_ids[index]
+		for side in range(6):
+			var neighbor := _fine_neighbors[index*6+side]
+			if neighbor >= 0 and _voxels[neighbor] != 0 and _tags[neighbor] == 0:
+				_reinforced_cells[neighbor] = 1
+
+
+class HollowConnectivity extends RefCounted:
+	var _dimensions: Vector3i
+	var _radius: int
+	var _offsets := PackedInt32Array()
+	var _inside: Array[PackedInt32Array] = []
+	var _neighbors := PackedInt32Array()
+	var _marks := PackedInt32Array()
+	var _queue := PackedInt32Array()
+	var _stamp := 0
+
+	func _init(dimensions: Vector3i, radius: int) -> void:
+		_dimensions = dimensions
+		_radius = radius
+		var steps: Array[Vector3i] = []
+		for z in range(-radius,radius+1):
+			for y in range(-radius,radius+1):
+				for x in range(-radius,radius+1): steps.append(Vector3i(x,y,z))
+		_marks.resize(steps.size())
+		_queue.resize(steps.size())
+		for point in steps:
+			_offsets.append(point.x+dimensions.x*(point.y+dimensions.y*point.z))
+			var links := PackedInt32Array()
+			for side in DIRECTIONS:
+				var next := point+side
+				if next == Vector3i.ZERO: continue
+				var offset := steps.find(next)
+				if offset >= 0: links.append(offset)
+			_inside.append(links)
+		for side in DIRECTIONS: _neighbors.append(steps.find(side))
+
+	func can_remove(voxels: PackedByteArray, index: int, point: Vector3i) -> bool:
+		if point.x < _radius or point.y < _radius or point.z < _radius or point.x >= _dimensions.x-_radius or point.y >= _dimensions.y-_radius or point.z >= _dimensions.z-_radius:
+			return false
+		_stamp += 1
+		var unmatched := 0
+		var start := -1
+		for adjacent in _neighbors:
+			if voxels[index+_offsets[adjacent]] == 0: continue
+			unmatched += 1
+			start = adjacent
+			_marks[adjacent] = -_stamp
+		if unmatched <= 1: return true
+		var head := 0
+		var tail := 1
+		_queue[0] = start
+		_marks[start] = _stamp
+		unmatched -= 1
+		# A deletion preserves every original connection if its surviving
+		# neighbors can still reach one another with that one cell excluded.
+		while head < tail:
+			var current := _queue[head]
+			head += 1
+			for next in _inside[current]:
+				if _marks[next] == _stamp or voxels[index+_offsets[next]] == 0: continue
+				if _marks[next] == -_stamp:
+					unmatched -= 1
+					if unmatched == 0: return true
+				_marks[next] = _stamp
+				_queue[tail] = next
+				tail += 1
+		return false
 
 
 func _build_depth_column_batches() -> void:
@@ -540,6 +896,30 @@ func _build_depth_column_batches() -> void:
 		column_batch.bounds = column_batch.bounds.grow(_cell * 0.5)
 
 
+func _build_body_cell_blocks() -> void:
+	# Template blocks are local to a posed part. Cuts can remove cells from a
+	# block, so its authored box remains a conservative bound for every recut.
+	const BLOCK_EDGE := 8
+	var blocks: Dictionary = {}
+	for index in _live_indices:
+		var part: int = _part_ids[index]
+		var coordinate := _coords(index) / BLOCK_EDGE
+		var key := Vector4i(coordinate.x, coordinate.y, coordinate.z, part)
+		var point := _cell_points[index]
+		var block: BodyCellBlock = blocks.get(key)
+		if block == null:
+			block = BodyCellBlock.new()
+			block.part = part
+			block.bounds = AABB(point, Vector3.ZERO)
+			blocks[key] = block
+			_body_cell_blocks.append(block)
+		else:
+			block.bounds = block.bounds.expand(point)
+		block.indices.append(index)
+	for block in _body_cell_blocks:
+		block.bounds = block.bounds.grow(_cell * 0.5)
+
+
 func _uses_fine_grid() -> bool:
 	return SeriesScript.supports(enemy_kind) or ArchetypesScript.supports(enemy_kind) or enemy_kind in ["normal", "tank", "ranged", "boss", "drone", "missile_drone", "barrier", "beam", "boss_carrier"]
 
@@ -558,23 +938,34 @@ func _make_template(meshes: Array) -> Dictionary:
 	var counts := PackedInt32Array()
 	counts.resize(PART_COUNT)
 	for index in _live_indices: counts[_part_ids[index]] += 1
-	var result := {"voxels":_voxels.duplicate(), "tags":_tags, "live":_live_indices.duplicate(), "parts":_part_ids, "points":_cell_points, "neighbors":_fine_neighbors, "hands":_hand_candidates, "columns":_depth_columns, "column_batches":_depth_column_batches, "core":_core_point, "meshes":meshes, "mesh_cell_counts":counts}
+	var result := {"voxels":_voxels.duplicate(), "tags":_tags, "live":_live_indices.duplicate(), "parts":_part_ids, "points":_cell_points, "neighbors":_fine_neighbors, "hands":_hand_candidates, "columns":_depth_columns, "column_batches":_depth_column_batches, "body_cell_blocks":_body_cell_blocks, "core":_core_point, "meshes":meshes, "mesh_cell_counts":counts}
+	if not _reinforced_cells.is_empty():
+		result["reinforced_cells"] = _reinforced_cells
+		result["hollow_intact_parts"] = _hollow_intact_parts
 	if _mesh_slice_ready:
 		result["slice_indices"] = _mesh_slice_indices
 		result["slice_arrays"] = _mesh_slice_arrays.duplicate()
 		_mesh_shared_slice_mask = FULL_MESH_MASK
-	if enemy_kind == "boss_carrier":
-		# Cache the intact authored frame. Cuts that can alter its connectivity
-		# or tags recompute the actual load-bearing groups.
+	if _uses_fine_grid():
 		var groups := _connected_components()
-		_refresh_carrier_hangers(groups)
-		result["single_body"] = groups.size() == 1
-		result["carrier_hangers"] = _carrier_hangers_connected.duplicate()
-	elif enemy_kind in ["tank","boss"]:
-		result["single_body"] = _connected_components().size() == 1
-	if SeriesScript.supports(enemy_kind):
-		_refresh_series_integrity(_connected_components())
-		result["series_integrity"] = _series_integrity.duplicate(true)
+		if groups.size() == 1:
+			var flags: int = groups[0].flags
+			var required := CORE_TAG | ANCHOR_TAG
+			var powered := true
+			if enemy_kind == "boss":
+				powered = (flags & (BOSS_LEFT_REACTOR_TAG | BOSS_RIGHT_REACTOR_TAG)) != 0
+			elif enemy_kind in SeriesScript.BOSSES:
+				powered = SeriesScript.powered_boss_modules(flags) != 0
+			else:
+				required |= HEAD_TAG
+			result["single_body"] = powered and (flags & required) == required
+		if enemy_kind == "boss_carrier":
+			_refresh_carrier_hangers(groups)
+			result["carrier_hangers"] = _carrier_hangers_connected.duplicate()
+		elif SeriesScript.supports(enemy_kind):
+			_refresh_series_integrity(groups)
+			result["series_integrity"] = _series_integrity.duplicate(true)
+			result["series_support_witnesses"] = _series_support_witnesses
 	return result
 
 
@@ -669,6 +1060,7 @@ func _refresh_boss_reactors(groups: Array[Dictionary]) -> void:
 
 
 func _refresh_series_integrity(groups: Array[Dictionary]) -> void:
+	_series_support_witnesses = PackedInt32Array()
 	var layout: Dictionary = SeriesScript.integrity_layout(enemy_kind)
 	var series_boss := enemy_kind in SeriesScript.BOSSES
 	var supports: Array = layout.get("supports",[])
@@ -699,6 +1091,7 @@ func _refresh_series_integrity(groups: Array[Dictionary]) -> void:
 				var support: int = remote_parts[part]
 				if not loaded[support] and AABB(supports[support].load_bounds).has_point(_cell_points[index]):
 					loaded[support] = true
+					_series_support_witnesses.append(index)
 					pending_remote -= 1
 					if pending_remote == 0: break
 	for i in range(supports.size()): active.append(loaded[i] if supports[i].has("load_bounds") else (flags&(8<<i)) != 0)
@@ -737,10 +1130,11 @@ func _body_palette() -> Array[Color]:
 func get_screen_bounds(camera: Camera3D) -> Rect2:
 	var low := Vector2(INF, INF)
 	var high := Vector2(-INF, -INF)
-	for part in _part_meshes:
+	for part_index in range(_part_meshes.size()):
+		var part := _part_meshes[part_index]
 		if not part.visible or part.mesh == null:
 			continue
-		var bounds: AABB = part.get_aabb()
+		var bounds := _part_body_bounds(part_index)
 		for corner in range(8):
 			var point: Vector3 = part.to_global(bounds.get_endpoint(corner))
 			if camera.is_position_behind(point):
@@ -1698,7 +2092,7 @@ func cut_blade_sweep(camera: Camera3D, frames: Array, power: float = 1.0) -> Dic
 	return _cut_shape(camera, DebrisScript.blade_motion_points(frames), power, frames)
 
 
-func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = []) -> Dictionary:
+func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = [], prepared: BodyCutWork = null, topology: CutTopology = null) -> Dictionary:
 	if not _configured or points.size() < 2:
 		return {"removed": 0, "killed": false}
 	var start_time := Time.get_ticks_usec()
@@ -1708,14 +2102,23 @@ func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blad
 		if child.get_meta("voxel_piece", false) and not child.is_queued_for_deletion():
 			var result: Dictionary = child.cut_path(camera, points, power) if blade_frames.is_empty() else child.cut_blade_sweep(camera, blade_frames, power)
 			fragment_removed += int(result.get("removed", 0))
-	var body_result := _cut_body(camera, points, power, blade_frames)
+	var body_result: Dictionary
+	if prepared == null:
+		body_result = _cut_body(camera, points, power, blade_frames)
+	else:
+		var selected := _entry_material_budget(prepared.cut_indices, prepared.camera_origin, false)
+		body_result = {"removed": 0, "killed": false}
+		if not selected.is_empty():
+			body_result = _apply_material_cut(selected, prepared.stroke, camera, start_time, topology)
 	var total_removed: int = int(body_result.get("removed", 0)) + fragment_removed
 	if fragment_removed > 0 and int(body_result.get("removed", 0)) == 0:
 		cut_count += 1
-		damaged.emit(self, get_aim_point(), fragment_removed)
+		if not body_result.get("contact",false):
+			damaged.emit(self, get_aim_point(), fragment_removed)
 	last_removed_count = total_removed
 	last_cut_usec = Time.get_ticks_usec() - start_time
-	return {"removed": total_removed, "killed": bool(body_result.get("killed", false))}
+	body_result.removed = total_removed
+	return body_result
 
 
 func get_remaining_voxel_count(include_fragments: bool = true) -> int:
@@ -1740,7 +2143,10 @@ func release_series_death_part(part: int) -> bool:
 	for index: int in _live_indices:
 		if _voxels[index] > 0 and int(_part_ids[index]) == part: indices.append(index)
 	if indices.is_empty() or not _spawn_fragment(indices,Vector2(0,-0.3),true): return false
-	for index: int in indices: _voxels[index] = 0
+	_material_revision += 1
+	for index: int in indices:
+		_voxels[index] = 0
+		_reinforced_wear.erase(index)
 	_hand_cache.clear()
 	_emitter_cache.clear()
 	_mesh_full_dirty_mask |= 1<<part
@@ -1784,10 +2190,9 @@ func blast_at(world_point: Vector3, radius: float) -> Dictionary:
 	for part in range(PART_COUNT):
 		var pose: Transform3D = global_transform * _part_pose(part)
 		poses.append(pose)
-		var mesh: ArrayMesh = _part_meshes[part].mesh
 		# Only a conservative posed-geometry rejection: the actual sphere / cell
 		# distance below still decides every removed voxel, including AoE edges.
-		relevant.append(mesh != null and (pose * mesh.get_aabb()).grow(radius).has_point(world_point))
+		relevant.append(_mesh_cell_counts[part] > 0 and (pose * _part_body_bounds(part)).grow(radius).has_point(world_point))
 	if not relevant.has(true):
 		return {"removed": 0, "killed": false}
 	for index in _live_indices:
@@ -1822,8 +2227,7 @@ func cut_wave(sweep: Transform3D, limits: AABB, stroke: Vector2) -> Dictionary:
 	for part in range(PART_COUNT):
 		var pose := inverse*global_transform*_part_pose(part)
 		poses.append(pose)
-		var mesh: ArrayMesh = _part_meshes[part].mesh
-		relevant.append(mesh != null and limits.intersects(pose*mesh.get_aabb()))
+		relevant.append(_mesh_cell_counts[part] > 0 and limits.intersects(pose*_part_body_bounds(part)))
 	if not relevant.has(true):
 		return {"removed":0}
 	var removed := PackedInt32Array()
@@ -1863,8 +2267,7 @@ func trace_projectile(from: Vector3, to: Vector3, radius: float = 0.0) -> Dictio
 		starts.append(local_from)
 		ends.append(local_to)
 		radii.append(local_radius)
-		var mesh: ArrayMesh = _part_meshes[part].mesh
-		relevant.append(mesh != null and _segment_box_fraction(local_from,local_to,mesh.get_aabb().grow(local_radius)) < INF)
+		relevant.append(_mesh_cell_counts[part] > 0 and _segment_box_fraction(local_from,local_to,_part_body_bounds(part).grow(local_radius)) < INF)
 	if not relevant.has(true):
 		return {"hit": false, "fraction": 1.0}
 	var earliest := INF
@@ -1901,6 +2304,70 @@ func _segment_box_fraction(from: Vector3, to: Vector3, bounds: AABB) -> float:
 	return enter
 
 
+func prepare_body_cut(camera: Camera3D, points: PackedVector2Array, power: float) -> BodyCutWork:
+	if not _configured or points.size() < 2:
+		return null
+	var aim_point := get_aim_point()
+	var rig_x := _rig.global_basis.x
+	var cell_screen := camera.unproject_position(aim_point + rig_x * _cell)
+	var core_screen := camera.unproject_position(aim_point)
+	var band := maxf(3.5, cell_screen.distance_to(core_screen) * (0.75 + power * 0.18))
+	var bounds := get_screen_bounds(camera).grow(band * 1.5)
+	var segments := PackedInt32Array()
+	var stroke := Vector2.ZERO
+	for segment in range(points.size() - 1):
+		if _segment_overlaps_rect(points[segment], points[segment + 1], bounds):
+			segments.append(segment)
+		var direction := points[segment + 1] - points[segment]
+		if direction.length_squared() > stroke.length_squared():
+			stroke = direction
+	if segments.is_empty():
+		return null
+	var work := BodyCutWork.new()
+	work.stroke = stroke
+	work._projection = CutProjection.new(camera)
+	work.camera_origin = work._projection.origin
+	work._aim_point = aim_point
+	work._rig_x = rig_x
+	work._root_pose = global_transform
+	work._path = DebrisScript.CutPathTest.new(points.duplicate(), segments, band)
+	work._band_squared = band * band
+	work._cell_points = _cell_points
+	work.voxels = _voxels.duplicate()
+	var armored := _body_cut_armored()
+	work._fine = _uses_fine_grid() and not armored
+	work._depth_budget = _body_cut_depth(power, armored)
+	for part in range(PART_COUNT):
+		work.part_poses.append(work._root_pose * _part_pose(part))
+	if work._fine:
+		work._blocks = _body_cell_blocks
+	else:
+		work._batches = _depth_column_batches
+		work._occlusion = _prepare_cut_occlusion(work.camera_origin, work._depth_budget, work.part_poses, work.voxels)
+	return work
+
+
+func _body_cut_armored() -> bool:
+	if SeriesScript.supports(enemy_kind):
+		return bool(SeriesScript.info(enemy_kind).armored)
+	return enemy_kind in ["tank", "boss", "shield_drone", "boss_carrier"]
+
+
+func _body_cut_depth(power: float, armored: bool) -> int:
+	match enemy_kind:
+		"shield_drone":
+			return clampi(int(floor(power * 2.0)), 2, _dimensions.z)
+		"tank":
+			return clampi(int(floor(power * 1.40)), 1, _dimensions.z)
+		"boss":
+			return clampi(int(floor(power * 1.25)), 1, _dimensions.z)
+		"boss_carrier":
+			return clampi(int(floor(power * 1.60)), 1, _dimensions.z)
+	if armored and SeriesScript.supports(enemy_kind):
+		return clampi(int(floor(power * 1.40)), 1, _dimensions.z)
+	return _dimensions.z
+
+
 func _cut_body(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = []) -> Dictionary:
 	if points.size() < 2:
 		return {"removed": 0, "killed": false}
@@ -1931,19 +2398,8 @@ func _cut_body(camera: Camera3D, points: PackedVector2Array, power: float, blade
 			stroke = direction
 	var cut_indices := PackedInt32Array()
 	var band_squared := band * band
-	var depth_budget: int = _dimensions.z
-	if enemy_kind == "shield_drone":
-		depth_budget = clampi(int(floor(power * 2.0)), 2, _dimensions.z)
-	elif enemy_kind == "tank":
-		depth_budget = clampi(int(floor(power * 1.40)), 1, _dimensions.z)
-	elif enemy_kind == "boss":
-		depth_budget = clampi(int(floor(power * 1.25)), 1, _dimensions.z)
-	elif enemy_kind == "boss_carrier":
-		depth_budget = clampi(int(floor(power * 1.60)),1,_dimensions.z)
-	var armored := enemy_kind in ["tank", "boss", "shield_drone", "boss_carrier"]
-	if SeriesScript.supports(enemy_kind):
-		armored = bool(SeriesScript.info(enemy_kind).armored)
-		if armored: depth_budget = clampi(int(floor(power*1.40)),1,_dimensions.z)
+	var armored := _body_cut_armored()
+	var depth_budget := _body_cut_depth(power, armored)
 	var part_poses: Array[Transform3D] = []
 	if armored or _uses_fine_grid():
 		for part in range(PART_COUNT):
@@ -1952,26 +2408,23 @@ func _cut_body(camera: Camera3D, points: PackedVector2Array, power: float, blade
 	# genuinely carve farther into the same material instead of subtracting HP.
 	# Heavy armor takes a shallow material bite, not most of a joint at once.
 	if _uses_fine_grid() and not armored:
-		var segment_bounds := _cut_segment_bounds(points, relevant_segments, band)
-		# The finer slasher grid is mostly air. Project occupied cells only, using
-		# the same three posed body parts as the mesh and retained fragments.
-		for index in _live_indices:
-			if _voxels[index] == 0:
+		var path_test := DebrisScript.CutPathTest.new(points, relevant_segments, band)
+		for block in _body_cell_blocks:
+			var pose := part_poses[block.part]
+			if regions.is_empty() and not block.overlaps(camera, pose, path_test):
 				continue
-			var world_point: Vector3 = part_poses[_part_ids[index]] * _cell_points[index]
-			if camera.is_position_behind(world_point):
-				continue
-			var screen := camera.unproject_position(world_point)
-			var intersects_path: bool = not regions.is_empty() and DebrisScript.point_in_sweep(screen, regions, band_squared)
-			for segment_index in range(relevant_segments.size()):
-				if not segment_bounds[segment_index].has_point(screen):
+			for index in block.indices:
+				if _voxels[index] == 0:
 					continue
-				var segment := relevant_segments[segment_index]
-				if Geometry2D.get_closest_point_to_segment(screen, points[segment], points[segment+1]).distance_squared_to(screen) <= band_squared:
-					intersects_path = true
-					break
-			if intersects_path:
-				cut_indices.append(index)
+				var world_point := pose * _cell_points[index]
+				if camera.is_position_behind(world_point):
+					continue
+				var screen := camera.unproject_position(world_point)
+				if path_test.contains(screen, band_squared) or (not regions.is_empty() and DebrisScript.point_in_sweep(screen, regions, band_squared)):
+					cut_indices.append(index)
+		# Block traversal is spatial. Restore the live list's ascending order
+		# before budget selection, effects and fragment motion consume the cells.
+		cut_indices.sort()
 	else:
 		cut_indices = _select_coarse_cut(camera, points, relevant_segments, regions, band, depth_budget, armored, part_poses)
 	cut_indices = _entry_material_budget(cut_indices,camera.global_position,false)
@@ -2175,20 +2628,51 @@ func _entry_material_budget(candidates: PackedInt32Array, reference: Vector3, ra
 
 
 func _commit_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera: Camera3D, start_time: int) -> Dictionary:
+	return _apply_material_cut(cut_indices, stroke, camera, start_time)
+
+
+static func _split_reinforced_contact(candidates: PackedInt32Array, reinforced: PackedByteArray, wear: Dictionary, tags: PackedByteArray, support_witnesses: PackedInt32Array) -> Dictionary:
+	var removed := PackedInt32Array()
+	var dented := PackedInt32Array()
+	for index in candidates:
+		# A shell cell next to the new cavity absorbs one hit. True weak-point
+		# tags and the current load-bearing witnesses keep their original rules.
+		if reinforced[index] != 0 and tags[index] == 0 and index not in support_witnesses and not wear.has(index):
+			dented.append(index)
+		else:
+			removed.append(index)
+	return {"removed":removed,"dented":dented}
+
+
+func _apply_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera: Camera3D, start_time: int, topology: CutTopology = null) -> Dictionary:
+	var dented := PackedInt32Array()
+	if not _reinforced_cells.is_empty():
+		var partition := topology.wear_partition if topology != null else _split_reinforced_contact(cut_indices,_reinforced_cells,_reinforced_wear,_tags,_series_support_witnesses)
+		cut_indices = partition.removed
+		dented = partition.dented
+		for index in dented: _reinforced_wear[index] = true
+		for index in cut_indices: _reinforced_wear.erase(index)
+		if cut_indices.is_empty():
+			return _finish_armored_contact(dented,stroke,camera,start_time)
 	# Integrity depends on occupied material only. Poses leave this cache valid;
 	# every real material removal / detached group goes through this commit.
 	_hand_cache.clear()
 	_emitter_cache.clear()
+	_material_revision += 1
 	var center := Vector3.ZERO
 	var spark_sources := PackedVector3Array()
+	var world := global_transform
+	var world_inverse := world.affine_inverse()
 	var poses: Array[Transform3D] = []
 	for part in range(PART_COUNT):
 		poses.append(_part_pose(part))
 	for index in cut_indices:
-		var point := to_global(poses[_part_ids[index]] * _cell_points[index])
-		center += to_local(point)
+		var point := world * (poses[_part_ids[index]] * _cell_points[index])
+		center += world_inverse * point
 		spark_sources.append(point)
 	center /= float(cut_indices.size())
+	for index in dented:
+		spark_sources.append(world * (poses[_part_ids[index]] * _cell_points[index]))
 	_cut_origin = center
 	# Keep the exact posed cut cells before removing material. The visual
 	# burst is chosen after connectivity decides whether this is a real sever.
@@ -2199,19 +2683,20 @@ func _commit_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera
 	var slice_update_limit := maxi(1024, _live_indices.size() / 8)
 	var cache_cut := _mesh_slice_ready and cut_indices.size() <= slice_update_limit
 	var removed_set: Dictionary = {}
+	var mark_after_detachment := _budgeted_mesh_update and cache_cut
 	for index in cut_indices:
 		dirty_mesh_mask |= 1 << _part_ids[index]
 		if cache_cut: removed_set[index] = true
 		_voxels[index] = 0
-	if cache_cut:
+	if cache_cut and not mark_after_detachment:
 		for index in cut_indices: _mark_removed_mesh_slices(index,removed_set)
-	else:
+	elif not cache_cut:
 		_mesh_full_dirty_mask |= dirty_mesh_mask
-	if _cut_boundary_stays_connected(cut_indices):
-		if is_instance_valid(camera):
-			DebrisScript.emit_cut_particles(self, camera, spark_sources, stroke, _cell, "body")
-		return _finish_material_cut(cut_indices.size(), center, dirty_mesh_mask, true, false, start_time)
-	var groups: Array[Dictionary] = _connected_components()
+	var stays_connected := topology.stays_connected if topology != null else _cut_boundary_stays_connected(cut_indices)
+	if stays_connected:
+		if mark_after_detachment: _mark_surviving_mesh_slices(removed_set)
+		return _finish_material_cut(cut_indices.size(), center, dirty_mesh_mask, true, false, start_time, camera, spark_sources, stroke)
+	var groups: Array[Dictionary] = topology.groups if topology != null else _connected_components()
 	var core_survives := false
 	var core_connected_to_base := false
 	var head_connected_to_base := false
@@ -2256,10 +2741,8 @@ func _commit_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera
 					primary = group_index
 	else:
 		dead = was_dead or not core_survives or not core_connected_to_base or not head_connected_to_base
-	_single_connected_body = not dead and groups.size() == 1 and enemy_kind in ["tank","boss","boss_carrier"]
+	_single_connected_body = not dead and groups.size() == 1 and _uses_fine_grid()
 	if dead and not was_dead: _restore_entry_visibility()
-	if is_instance_valid(camera):
-		DebrisScript.emit_cut_particles(self, camera, spark_sources, stroke, _cell, "sever" if dead and not was_dead else "body")
 	for group_index in range(groups.size()):
 		if series_boss and dead and group_index == primary: continue
 		if not dead:
@@ -2271,7 +2754,12 @@ func _commit_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera
 			elif group_index == primary:
 				continue
 		var indices: PackedInt32Array = groups[group_index]["indices"]
-		if _spawn_fragment(indices, stroke, dead):
+		var spawned := false
+		if _budgeted_mesh_update and topology != null and topology.fragments.has(group_index):
+			spawned = _spawn_prepared_fragments(topology.fragments[group_index], stroke, dead)
+		else:
+			spawned = _spawn_fragment(indices, stroke, dead)
+		if spawned:
 			# A small detached edge only changes nearby planes. Use the same
 			# exact face invalidation as the cut that freed it.
 			var cache_detachment := cache_cut and removed_set.size() + indices.size() <= slice_update_limit
@@ -2282,15 +2770,38 @@ func _commit_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera
 				else:
 					_mesh_full_dirty_mask |= 1 << _part_ids[index]
 				_voxels[index] = 0
-			if cache_detachment:
+				if not _reinforced_wear.is_empty(): _reinforced_wear.erase(index)
+			if cache_detachment and not mark_after_detachment:
 				for index in indices:
 					_mark_removed_mesh_slices(index, removed_set)
-	return _finish_material_cut(cut_indices.size(), center, dirty_mesh_mask, core_survives, dead and not was_dead, start_time)
+	if mark_after_detachment:
+		_mark_surviving_mesh_slices(removed_set)
+	if topology != null and not dead:
+		_prepared_carrier_mesh = topology.carrier_mesh_plan
+	return _finish_material_cut(cut_indices.size(), center, dirty_mesh_mask, core_survives, dead and not was_dead, start_time, camera, spark_sources, stroke)
 
 
-func _finish_material_cut(removed: int, center: Vector3, dirty_mesh_mask: int, core_survives: bool, killed: bool, start_time: int) -> Dictionary:
+func _finish_armored_contact(dented: PackedInt32Array, stroke: Vector2, camera: Camera3D, start_time: int) -> Dictionary:
+	_material_revision += 1
+	var point := Vector3.ZERO
+	var sources := PackedVector3Array()
+	for index in dented:
+		var source := _posed_world_point(index)
+		point += source
+		sources.append(source)
+	if is_instance_valid(camera):
+		DebrisScript.emit_cut_particles(self,camera,sources,stroke,_cell,"body")
+	last_removed_count = 0
+	last_cut_usec = Time.get_ticks_usec() - start_time
+	damaged.emit(self,point/float(dented.size()),0)
+	return {"contact":true,"removed":0,"killed":false}
+
+
+func _finish_material_cut(removed: int, center: Vector3, dirty_mesh_mask: int, core_survives: bool, killed: bool, start_time: int, camera: Camera3D, spark_sources: PackedVector3Array, stroke: Vector2) -> Dictionary:
 	_next_mesh_mask = dirty_mesh_mask
 	_rebuild_body()
+	if is_instance_valid(camera):
+		DebrisScript.emit_cut_particles(self, camera, spark_sources, stroke, _cell, "sever" if killed else "body")
 	if is_instance_valid(_reactor):
 		_reactor.visible = not dead and core_survives
 	if dead:
@@ -2306,62 +2817,48 @@ func _finish_material_cut(removed: int, center: Vector3, dirty_mesh_mask: int, c
 	return {"removed": removed, "killed": killed}
 
 
+func _prepare_cut_occlusion(camera_origin: Vector3, depth_budget: int, part_poses: Array[Transform3D], occupancy: PackedByteArray) -> SeriesOcclusionWork:
+	if not SeriesScript.supports(enemy_kind):
+		return null
+	var work := SeriesOcclusionWork.new()
+	work._voxels = occupancy
+	work._part_ids = _part_ids
+	work._dimensions = _dimensions
+	work._cell = _cell
+	work.low = _point(0, 0, 0) - Vector3.ONE * _cell * 0.5
+	work.budget = depth_budget
+	var full_bounds := AABB(work.low, Vector3(_dimensions) * _cell)
+	# Each ray can share the same active parts, bounds and camera transforms.
+	for part in range(PART_COUNT):
+		if _mesh_cell_counts.size() == PART_COUNT and _mesh_cell_counts[part] == 0:
+			continue
+		var inverse := part_poses[part].affine_inverse()
+		var bounds := full_bounds
+		if _part_meshes.size() == PART_COUNT and _part_meshes[part].mesh != null:
+			bounds = _part_body_bounds(part)
+		work.parts.append(part)
+		work.inverse_poses.append(inverse)
+		work.origins.append(inverse * camera_origin)
+		work.bounds.append(bounds)
+		# Include an extra grid cell on each edge for mesh rounding.
+		var first_cell := Vector3i(((bounds.position - work.low) / _cell).floor()) - Vector3i.ONE
+		var past_last_cell := Vector3i(((bounds.end - work.low) / _cell).ceil()) + Vector3i.ONE
+		work.starts.append(first_cell.clamp(Vector3i.ZERO, _dimensions))
+		work.ends.append(past_last_cell.clamp(Vector3i.ZERO, _dimensions))
+	return null if work.parts.is_empty() else work
+
+
 func _select_coarse_cut(camera: Camera3D, points: PackedVector2Array, relevant_segments: PackedInt32Array, regions: Array[Dictionary], band: float, depth_budget: int, _armored: bool, part_poses: Array[Transform3D]) -> PackedInt32Array:
 	var cut_indices := PackedInt32Array()
-	var segment_bounds := _cut_segment_bounds(points, relevant_segments, band)
+	var path_test := DebrisScript.CutPathTest.new(points, relevant_segments, band)
 	var band_squared := band * band
 	var camera_origin := camera.global_position
-	var occluding_parts := PackedInt32Array()
-	var inverse_poses: Array[Transform3D] = []
-	var local_origins := PackedVector3Array()
-	var occlusion_bounds: Array[AABB] = []
-	var occlusion_grid_starts: Array[Vector3i] = []
-	var occlusion_grid_ends: Array[Vector3i] = []
-	var grid_low := Vector3.ZERO
-	if SeriesScript.supports(enemy_kind):
-		grid_low = _point(0, 0, 0) - Vector3.ONE * _cell * 0.5
-		var full_bounds := AABB(grid_low, Vector3(_dimensions) * _cell)
-		# A cut selects all candidates before changing occupancy or meshes.
-		# Each ray can share the same active parts, bounds and camera transforms.
-		for part in range(PART_COUNT):
-			if _mesh_cell_counts.size() == PART_COUNT and _mesh_cell_counts[part] == 0:
-				continue
-			var inverse := part_poses[part].affine_inverse()
-			var bounds := full_bounds
-			if _part_meshes.size() == PART_COUNT and _part_meshes[part].mesh != null:
-				bounds = _part_meshes[part].mesh.get_aabb()
-			occluding_parts.append(part)
-			inverse_poses.append(inverse)
-			local_origins.append(inverse * camera_origin)
-			occlusion_bounds.append(bounds)
-			# Include an extra grid cell on each edge for mesh rounding.
-			# The ray can stop at the first monotonic coordinate past this box.
-			var first_cell := Vector3i(((bounds.position - grid_low) / _cell).floor()) - Vector3i.ONE
-			var past_last_cell := Vector3i(((bounds.end - grid_low) / _cell).ceil()) + Vector3i.ONE
-			occlusion_grid_starts.append(first_cell.clamp(Vector3i.ZERO, _dimensions))
-			occlusion_grid_ends.append(past_last_cell.clamp(Vector3i.ZERO, _dimensions))
 	# Columns contain authored occupied cells only, ordered by their real Z.
 	# Removed cells are skipped, while the first *surviving* facing layer still
 	# blocks later layers when the narrow blade missed it. Fine grids need not
 	# walk their much larger empty bounding volume to preserve this rule.
-	var work: SeriesOcclusionWork
-	if not occluding_parts.is_empty():
-		work = SeriesOcclusionWork.new()
-		work._voxels = _voxels
-		work._part_ids = _part_ids
-		work._dimensions = _dimensions
-		work._cell = _cell
-		work.low = grid_low
-		work.budget = depth_budget
-		work.parts = occluding_parts
-		work.inverse_poses = inverse_poses
-		work.origins = local_origins
-		work.bounds = occlusion_bounds
-		work.starts = occlusion_grid_starts
-		work.ends = occlusion_grid_ends
-	var cut_bounds := Rect2()
-	for bounds in segment_bounds:
-		cut_bounds = cut_bounds.merge(bounds) if cut_bounds.has_area() else bounds
+	var work := _prepare_cut_occlusion(camera_origin, depth_budget, part_poses, _voxels)
+	var cut_bounds := path_test.coverage
 	for region in regions:
 		var bounds: Rect2 = region.bounds
 		cut_bounds = cut_bounds.merge(bounds) if cut_bounds.has_area() else bounds
@@ -2381,15 +2878,7 @@ func _select_coarse_cut(camera: Camera3D, points: PackedVector2Array, relevant_s
 				if camera.is_position_behind(world_point):
 					continue
 				var screen := camera.unproject_position(world_point)
-				var intersects_path: bool = not regions.is_empty() and DebrisScript.point_in_sweep(screen,regions,band_squared)
-				for segment_index in range(relevant_segments.size()):
-					if not segment_bounds[segment_index].has_point(screen):
-						continue
-					var segment := relevant_segments[segment_index]
-					if Geometry2D.get_closest_point_to_segment(screen,points[segment],points[segment+1]).distance_squared_to(screen) <= band_squared:
-						intersects_path = true
-						break
-				if not intersects_path:
+				if not path_test.contains(screen, band_squared) and (regions.is_empty() or not DebrisScript.point_in_sweep(screen, regions, band_squared)):
 					break
 				if work != null:
 					work.candidate_indices.append(index)
@@ -2405,17 +2894,6 @@ func _select_coarse_cut(camera: Camera3D, points: PackedVector2Array, relevant_s
 		work.column_offsets.append(work.candidate_indices.size())
 		return work.select()
 	return cut_indices
-
-
-func _cut_segment_bounds(points: PackedVector2Array, segments: PackedInt32Array, band: float) -> Array[Rect2]:
-	var bounds: Array[Rect2] = []
-	for index in segments:
-		var start := points[index]
-		var end := points[index + 1]
-		# Rect2 excludes its right/bottom edge. Pad only this coarse rejection;
-		# the original closest-point test still accepts the exact cut radius.
-		bounds.append(Rect2(start.min(end), (end - start).abs()).grow(band + 0.001))
-	return bounds
 
 
 func _build_robot() -> void:
@@ -3188,10 +3666,91 @@ func _connected_components() -> Array[Dictionary]:
 	return result
 
 
+func begin_budgeted_mesh_update() -> void:
+	assert(not _budgeted_mesh_update)
+	_budgeted_mesh_update = not OS.has_feature("web") and OS.get_processor_count() >= 4
+
+
+func end_budgeted_mesh_update() -> void:
+	_budgeted_mesh_update = false
+
+
+func has_budgeted_mesh_update() -> bool:
+	return not _body_mesh_jobs.is_empty() or not _detached_mesh_owners.is_empty()
+
+
+func service_budgeted_mesh_update(deadline_usec: int) -> int:
+	if not has_budgeted_mesh_update():
+		return MESH_QUEUE_EMPTY
+	if Time.get_ticks_usec() >= deadline_usec:
+		return MESH_WAITING
+	var progressed := false
+	for job_index in range(_body_mesh_jobs.size()):
+		var job := _body_mesh_jobs[job_index]
+		if not WorkerThreadPool.is_task_completed(job.task):
+			continue
+		WorkerThreadPool.wait_for_task_completion(job.task)
+		progressed = true
+		if job.replacement != null:
+			job.replacement.start()
+			_body_mesh_jobs[job_index] = job.replacement
+		else:
+			_body_mesh_jobs.remove_at(job_index)
+			if not job.obsolete:
+				_commit_body_mesh_job(job)
+				return MESH_PROGRESS if has_budgeted_mesh_update() else MESH_QUEUE_EMPTY
+			break
+	for fragment_index in range(_detached_mesh_owners.size()):
+		if Time.get_ticks_usec() >= deadline_usec:
+			break
+		var fragment := _detached_mesh_owners[fragment_index]
+		if is_instance_valid(fragment) and not fragment.service_initial_mesh():
+			continue
+		_detached_mesh_owners.remove_at(fragment_index)
+		return MESH_PROGRESS if has_budgeted_mesh_update() else MESH_QUEUE_EMPTY
+	if not has_budgeted_mesh_update():
+		return MESH_QUEUE_EMPTY
+	return MESH_PROGRESS if progressed else MESH_WAITING
+
+
+func _discard_body_mesh_jobs() -> void:
+	for job in _body_mesh_jobs:
+		WorkerThreadPool.wait_for_task_completion(job.task)
+	_body_mesh_jobs.clear()
+	_detached_mesh_owners.clear()
+	_body_mesh_job_mask = 0
+	_budgeted_mesh_update = false
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		_discard_body_mesh_jobs()
+
+
+func _commit_body_mesh_job(job: BodyMeshJob) -> void:
+	var part := job.batch.part
+	_mesh_slice_arrays[part] = job.slices
+	_last_rebuilt_slices += job.rebuilt_slices
+	_last_reused_slices += job.reused_slices
+	_part_meshes[part].mesh = _mesh_from_arrays(job.arrays)
+	_part_meshes[part].visible = _part_meshes[part].mesh != null
+	_body_mesh_job_mask &= ~(1 << part)
+
+
+func _part_body_bounds(part: int) -> AABB:
+	if _body_mesh_job_mask & (1 << part):
+		return _pending_body_bounds[part]
+	var mesh: ArrayMesh = _part_meshes[part].mesh
+	return mesh.get_aabb() if mesh != null else AABB()
+
+
 func _rebuild_body() -> void:
+	if not _budgeted_mesh_update:
+		_take_pending_mesh_dirtiness()
 	_last_rebuilt_slices = 0
 	_last_reused_slices = 0
-	if _mesh_cell_counts.size() != PART_COUNT:
+	var building_intact := _mesh_cell_counts.is_empty()
+	if building_intact:
 		_mesh_cell_counts.resize(PART_COUNT)
 	if not _initial_meshes.is_empty():
 		_mesh_cell_counts = _initial_mesh_cell_counts.duplicate()
@@ -3207,41 +3766,89 @@ func _rebuild_body() -> void:
 			_seed_mesh_slices(meshes)
 		_refresh_weapon_visibility()
 		return
+	if not building_intact:
+		_mesh_full_dirty_mask |= _hollow_intact_parts & _next_mesh_mask
+		_hollow_intact_parts &= ~_next_mesh_mask
 	var groups: Array[PackedInt32Array] = []
-	for part in range(PART_COUNT): groups.append(PackedInt32Array())
-	var retained := PackedInt32Array()
-	for index in _live_indices:
-		if _voxels[index] != 0:
-			var part: int = _part_ids[index]
-			if _next_mesh_mask & (1 << part): groups[part].append(index)
-			retained.append(index)
-	_live_indices = retained
+	var defer_mesh := _budgeted_mesh_update and _mesh_slice_ready
+	var carrier_plan := _prepared_carrier_mesh if defer_mesh else null
+	_prepared_carrier_mesh = null
+	var mesh_voxels := _voxels
+	if defer_mesh:
+		_pending_body_bounds.resize(PART_COUNT)
+		mesh_voxels = _voxels.duplicate()
+	if carrier_plan != null:
+		groups = carrier_plan.groups
+		for part in range(PART_COUNT):
+			if _next_mesh_mask & (1 << part):
+				_pending_body_bounds[part] = carrier_plan.bounds[part]
+		_live_indices = carrier_plan.live
+	else:
+		for part in range(PART_COUNT): groups.append(PackedInt32Array())
+		var retained := PackedInt32Array()
+		for index in _live_indices:
+			if _voxels[index] != 0:
+				var part: int = _part_ids[index]
+				if _next_mesh_mask & (1 << part):
+					if defer_mesh:
+						var point: Vector3 = _cell_points[index]
+						_pending_body_bounds[part] = AABB(point, Vector3.ZERO) if groups[part].is_empty() else _pending_body_bounds[part].expand(point)
+					groups[part].append(index)
+				retained.append(index)
+		_live_indices = retained
+	var plane_work := MeshPlaneWork.new()
+	var plane_batches: Array[MeshSliceBatch] = []
+	for part in range(PART_COUNT):
+		var batch: MeshSliceBatch
+		if _next_mesh_mask & (1 << part) and not groups[part].is_empty() and _mesh_slice_ready and (_mesh_full_dirty_mask & (1 << part)) == 0 and not _mesh_dirty_slices[part].is_empty():
+			batch = _mesh_slice_batch(part)
+			batch.keys = _mesh_dirty_slices[part].keys()
+			if not defer_mesh:
+				plane_work.add(batch)
+		plane_batches.append(batch)
+	if plane_work.size() >= 16 and OS.get_processor_count() >= 4 and not OS.has_feature("web"):
+		plane_work.run()
 	for part_index in range(PART_COUNT):
 		if (_next_mesh_mask & (1 << part_index)) == 0:
 			continue
 		var indices: PackedInt32Array = groups[part_index]
 		_mesh_cell_counts[part_index] = indices.size()
 		if indices.is_empty():
+			if _body_mesh_job_mask & (1 << part_index):
+				for job in _body_mesh_jobs:
+					if not job.obsolete and job.batch.part == part_index:
+						job.obsolete = true
+						job.replacement = null
+						break
+				_body_mesh_job_mask &= ~(1 << part_index)
 			_part_meshes[part_index].mesh = null
 			if _mesh_slice_ready:
 				_mesh_slice_arrays[part_index] = {}
 				_mesh_shared_slice_mask &= ~(1 << part_index)
 				_mesh_dirty_slices[part_index].clear()
-		elif _mesh_slice_ready and (_mesh_full_dirty_mask & (1 << part_index)) == 0 and not _mesh_dirty_slices[part_index].is_empty():
+		elif defer_mesh:
+			var job := BodyMeshJob.new()
+			job.batch = plane_batches[part_index]
+			if job.batch == null:
+				job.batch = _mesh_slice_batch(part_index)
+				job.full = true
+			else:
+				job.slices = _mesh_slice_arrays[part_index].duplicate()
+			job.batch.voxels = mesh_voxels
+			_pending_body_bounds[part_index] = _pending_body_bounds[part_index].grow(_cell * 0.5)
+			_mesh_shared_slice_mask &= ~(1 << part_index)
+			_mesh_dirty_slices[part_index].clear()
+			_schedule_body_mesh_job(job)
+			continue
+		elif plane_batches[part_index] != null:
 			if _mesh_shared_slice_mask & (1 << part_index):
 				_mesh_slice_arrays[part_index] = _mesh_slice_arrays[part_index].duplicate()
 				_mesh_shared_slice_mask &= ~(1 << part_index)
 			var slices: Dictionary = _mesh_slice_arrays[part_index]
-			var batch := _mesh_slice_batch(part_index)
-			batch.keys = _mesh_dirty_slices[part_index].keys()
-			var threaded := indices.size() >= 4096 and batch.keys.size() >= 12 and OS.get_processor_count() >= 4
-			if threaded:
-				batch.results.resize(batch.keys.size())
-				var task := WorkerThreadPool.add_group_task(batch.process, batch.keys.size(), 4, true, "Build damaged voxel planes")
-				WorkerThreadPool.wait_for_group_task_completion(task)
+			var batch := plane_batches[part_index]
 			for plane in range(batch.keys.size()):
 				var key: Vector2i = batch.keys[plane]
-				var patch: Dictionary = batch.results[plane] if threaded else batch.build(key)
+				var patch: Dictionary = batch.results[plane] if not batch.results.is_empty() else batch.build(key)
 				if patch.is_empty(): slices.erase(key)
 				else: slices[key] = patch
 				_last_rebuilt_slices += 1
@@ -3262,6 +3869,52 @@ func _rebuild_body() -> void:
 	_next_mesh_mask = FULL_MESH_MASK
 	_mesh_full_dirty_mask = 0
 	_refresh_weapon_visibility()
+
+
+func _take_pending_mesh_dirtiness() -> void:
+	var pending_mask := _body_mesh_job_mask & _next_mesh_mask
+	if pending_mask == 0:
+		return
+	for active in _body_mesh_jobs:
+		var part := active.batch.part
+		var part_bit := 1 << part
+		if active.obsolete or (pending_mask & part_bit) == 0:
+			continue
+		var latest := active.replacement if active.replacement != null else active
+		if latest.full:
+			_mesh_full_dirty_mask |= part_bit
+		else:
+			for key: Vector2i in latest.batch.keys:
+				_mesh_dirty_slices[part][key] = true
+		active.replacement = null
+		active.obsolete = true
+		_body_mesh_job_mask &= ~part_bit
+
+
+func _schedule_body_mesh_job(job: BodyMeshJob) -> void:
+	var part_bit := 1 << job.batch.part
+	if _body_mesh_job_mask & part_bit:
+		for active in _body_mesh_jobs:
+			if active.obsolete or active.batch.part != job.batch.part:
+				continue
+			var previous := active.replacement if active.replacement != null else active
+			# Slices still reflect the most recent submitted mesh. Any dirty
+			# planes from its unsubmitted successors must stay in this rebuild.
+			if previous.full or job.full:
+				job.full = true
+				job.slices.clear()
+			else:
+				var keys: Dictionary = {}
+				for key: Vector2i in previous.batch.keys:
+					keys[key] = true
+				for key: Vector2i in job.batch.keys:
+					keys[key] = true
+				job.batch.keys = keys.keys()
+			active.replacement = job
+			return
+	_body_mesh_job_mask |= part_bit
+	_body_mesh_jobs.append(job)
+	job.start()
 
 
 func _seed_mesh_slices(meshes: Array) -> void:
@@ -3324,8 +3977,97 @@ func _mark_removed_mesh_slices(index: int, removed: Dictionary) -> void:
 			dirty[Vector2i(side^1,coordinate[axis]+DIRECTIONS[side][axis])] = true
 
 
+func _mark_surviving_mesh_slices(removed: Dictionary) -> void:
+	var removed_counts := PackedInt32Array()
+	removed_counts.resize(PART_COUNT)
+	for index: int in removed:
+		removed_counts[_part_ids[index]] += 1
+	var incremental := 0
+	for part in range(PART_COUNT):
+		if removed_counts[part] > 0 and removed_counts[part] < _mesh_cell_counts[part]:
+			incremental |= 1 << part
+	incremental &= ~_mesh_full_dirty_mask
+	for index: int in removed:
+		if incremental & (1 << _part_ids[index]):
+			_mark_removed_mesh_slices(index, removed)
+
+
 # A plane batch holds read-only material and topology during its synchronous job.
 # Workers write only their preallocated result slot. The main thread owns meshes.
+class MeshPlaneWork extends RefCounted:
+	var batches: Array[MeshSliceBatch] = []
+	var planes := PackedInt32Array()
+
+	func size() -> int:
+		return planes.size()
+
+	func add(batch: MeshSliceBatch) -> void:
+		for i in range(batch.keys.size()):
+			batches.append(batch)
+			planes.append(i)
+
+	func run() -> void:
+		for i in range(size()):
+			if planes[i] == 0:
+				batches[i].results.resize(batches[i].keys.size())
+		var task := WorkerThreadPool.add_group_task(_build_plane, size(), 4, true, "Build damaged voxel planes")
+		WorkerThreadPool.wait_for_group_task_completion(task)
+
+	func _build_plane(i: int) -> void:
+		batches[i].process(planes[i])
+
+
+class BodyMeshJob extends RefCounted:
+	var batch: MeshSliceBatch
+	var full := false
+	var task := -1
+	var obsolete := false
+	var replacement: BodyMeshJob
+	var slices: Dictionary = {}
+	var arrays: Array = []
+	var rebuilt_slices := 0
+	var reused_slices := 0
+
+	func start() -> void:
+		task = WorkerThreadPool.add_task(run, true, "Build damaged voxel part")
+
+	func run() -> void:
+		# Inputs retain their own packed-array values. The node and its mesh
+		# resources are only read or changed by the main thread.
+		var keys := batch.keys
+		if full:
+			keys = []
+			for plane: Vector2i in batch.source_planes:
+				keys.append(Vector2i(plane.x * 2, plane.y))
+				keys.append(Vector2i(plane.x * 2 + 1, plane.y))
+		for key: Vector2i in keys:
+			var patch := batch.build(key)
+			if patch.is_empty():
+				slices.erase(key)
+			else:
+				slices[key] = patch
+		rebuilt_slices = keys.size()
+		reused_slices = maxi(0, slices.size() - rebuilt_slices)
+		arrays = pack_slices(slices)
+
+	static func pack_slices(slices: Dictionary) -> Array:
+		var vertices := PackedVector3Array()
+		var normals := PackedVector3Array()
+		var colors := PackedColorArray()
+		for slice: Dictionary in slices.values():
+			vertices.append_array(slice.vertices)
+			normals.append_array(slice.normals)
+			colors.append_array(slice.colors)
+		if vertices.is_empty():
+			return []
+		var arrays: Array = []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = vertices
+		arrays[Mesh.ARRAY_NORMAL] = normals
+		arrays[Mesh.ARRAY_COLOR] = colors
+		return arrays
+
+
 class MeshSliceBatch extends RefCounted:
 	var dimensions: Vector3i
 	var cell_size: float
@@ -3349,6 +4091,8 @@ class MeshSliceBatch extends RefCounted:
 		var u := 1 if axis==0 else 0
 		var v := 2 if axis<2 else 1
 		var row := dimensions[u]
+		var plane := PackedByteArray()
+		plane.resize(row*dimensions[v])
 		var layers: Dictionary = {}
 		var authored: PackedInt32Array = source_planes.get(Vector2i(axis,key.y),PackedInt32Array())
 		for index in authored:
@@ -3357,8 +4101,10 @@ class MeshSliceBatch extends RefCounted:
 			if adjacent>=0 and voxels[adjacent]!=0 and part_ids[adjacent]==part: continue
 			var coordinate := Vector3i(index%dimensions.x,(index/dimensions.x)%dimensions.y,index/(dimensions.x*dimensions.y))
 			var material := int(voxels[index])
-			if not layers.has(material): layers[material] = {}
-			layers[material][coordinate[u]+coordinate[v]*row] = true
+			var cell := coordinate[u]+coordinate[v]*row
+			if not layers.has(material): layers[material] = PackedInt32Array()
+			layers[material].append(cell)
+			plane[cell] = material
 		if layers.is_empty(): return {}
 		var vertices := PackedVector3Array()
 		var colors := PackedColorArray()
@@ -3369,27 +4115,27 @@ class MeshSliceBatch extends RefCounted:
 		var shade := 0.84+maxf(normal.y,0.0)*0.16
 		var palette := source_palette
 		for material: int in layers:
-			var mask: Dictionary = layers[material]
+			var seeds: PackedInt32Array = layers[material]
 			var color: Color = palette[material]
 			var tint := Color(color.r*shade,color.g*shade,color.b*shade,1.0)
 			var layer_start := vertices.size()
-			for seed: int in mask.keys():
-				if not mask.has(seed): continue
+			for seed: int in seeds:
+				if plane[seed] == 0: continue
 				var x: int = seed%row
 				var y: int = seed/row
 				var width := 1
-				while x+width<row and mask.has(seed+width): width += 1
+				while x+width<row and plane[seed+width]==material: width += 1
 				var height := 1
 				while y+height<dimensions[v]:
 					var complete := true
 					for step in range(width):
-						if not mask.has(seed+height*row+step):
+						if plane[seed+height*row+step]!=material:
 							complete = false
 							break
 					if not complete: break
 					height += 1
 				for yy in range(height):
-					for xx in range(width): mask.erase(seed+xx+yy*row)
+					for xx in range(width): plane[seed+xx+yy*row] = 0
 				var coordinate := Vector3i.ZERO
 				coordinate[axis] = key.y
 				coordinate[u] = x
@@ -3431,19 +4177,12 @@ func _mesh_slice_batch(part: int) -> MeshSliceBatch:
 
 
 func _assemble_mesh_slices(slices: Dictionary) -> ArrayMesh:
-	var vertices := PackedVector3Array()
-	var normals := PackedVector3Array()
-	var colors := PackedColorArray()
-	for slice: Dictionary in slices.values():
-		vertices.append_array(slice.vertices)
-		normals.append_array(slice.normals)
-		colors.append_array(slice.colors)
-	if vertices.is_empty(): return null
-	var arrays: Array = []
-	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = vertices
-	arrays[Mesh.ARRAY_NORMAL] = normals
-	arrays[Mesh.ARRAY_COLOR] = colors
+	return _mesh_from_arrays(BodyMeshJob.pack_slices(slices))
+
+
+func _mesh_from_arrays(arrays: Array) -> ArrayMesh:
+	if arrays.is_empty():
+		return null
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
 	return mesh
@@ -3493,6 +4232,24 @@ func _add_face(surface: SurfaceTool, center: Vector3, side: int, color: Color) -
 		surface.add_vertex(vertex)
 
 
+func _has_fragment_capacity(count: int) -> bool:
+	var piece_count := 0
+	for child in get_children():
+		if child.get_meta("voxel_piece", false) and not child.is_queued_for_deletion():
+			piece_count += 1
+	return piece_count + count <= DebrisScript.MAX_VOXEL_PIECES
+
+
+func _spawn_prepared_fragments(parts: Array, stroke: Vector2, lethal: bool) -> bool:
+	if not _has_fragment_capacity(parts.size()):
+		return false
+	for part: FragmentPart in parts:
+		var source_mesh := _fragment_source_mesh(part.cells.size(), part.part)
+		var pending_bounds := part.bounds if source_mesh == null else AABB()
+		_attach_posed_fragment(part.cells, part.pose, part.center, part.lowest_y, stroke, lethal, source_mesh, {}, pending_bounds)
+	return true
+
+
 func _spawn_fragment(indices: PackedInt32Array, stroke: Vector2, lethal: bool) -> bool:
 	if indices.is_empty():
 		return false
@@ -3502,16 +4259,62 @@ func _spawn_fragment(indices: PackedInt32Array, stroke: Vector2, lethal: bool) -
 		if not groups.has(part):
 			groups[part] = PackedInt32Array()
 		groups[part].append(index)
-	var piece_count := 0
-	for child in get_children():
-		if child.get_meta("voxel_piece", false) and not child.is_queued_for_deletion():
-			piece_count += 1
-	if piece_count + groups.size() > DebrisScript.MAX_VOXEL_PIECES:
+	if not _has_fragment_capacity(groups.size()):
 		# Budget limits motion, never the amount of remaining visible material.
 		return false
+	if not _budgeted_mesh_update and groups.size() >= 3 and indices.size() >= 1000 and OS.get_processor_count() >= 4 and not OS.has_feature("web"):
+		var batch := FragmentBuildBatch.new()
+		batch.dimensions = _dimensions
+		batch.voxels = _voxels
+		batch.points = _cell_points
+		batch.cell_size = _cell
+		batch.origin = _point(0,0,0)
+		batch.palette = _body_palette()
+		var shared: Array[ArrayMesh] = []
+		for part: int in groups:
+			var part_cells: PackedInt32Array = groups[part]
+			var source_mesh := _fragment_source_mesh(part_cells.size(), part)
+			shared.append(source_mesh)
+			batch.jobs.append({"part":part,"indices":part_cells,"pose":_part_pose(part),"mesh_needed":source_mesh == null})
+		batch.results.resize(shared.size())
+		var task := WorkerThreadPool.add_group_task(batch.process, shared.size(), 4, true, "Build severed voxel surfaces")
+		WorkerThreadPool.wait_for_group_task_completion(task)
+		for j in range(shared.size()):
+			var job: Dictionary = batch.jobs[j]
+			var result: Dictionary = batch.results[j]
+			_attach_posed_fragment(result.cells, job.pose, result.center, result.lowest_y, stroke, lethal, shared[j], result.mesh)
+		return true
 	for part in groups:
 		_spawn_posed_fragment(groups[part], int(part), stroke, lethal)
 	return true
+
+
+class FragmentBuildBatch extends RefCounted:
+	var dimensions: Vector3i
+	var voxels: PackedByteArray
+	var points: PackedVector3Array
+	var cell_size: float
+	var origin: Vector3
+	var palette: Array[Color]
+	var jobs: Array[Dictionary] = []
+	var results: Array[Dictionary] = []
+
+	func process(job_index: int) -> void:
+		var job: Dictionary = jobs[job_index]
+		var indices: PackedInt32Array = job.indices
+		var pose: Transform3D = job.pose
+		var lowest_y := INF
+		var center := Vector3.ZERO
+		var cells: Dictionary = {}
+		for index in indices:
+			var coordinate := Vector3i(index%dimensions.x, (index/dimensions.x)%dimensions.y, index/(dimensions.x*dimensions.y))
+			var point: Vector3 = points[index]
+			center += point
+			lowest_y = minf(lowest_y, (pose*point).y)
+			cells[coordinate] = int(voxels[index])
+		center /= float(indices.size())
+		var mesh := DebrisScript.build_fragment_mesh(cells, cell_size, palette, origin-center) if job.mesh_needed else {}
+		results[job_index] = {"cells":cells,"center":center,"lowest_y":lowest_y,"mesh":mesh}
 
 
 func _spawn_posed_fragment(indices: PackedInt32Array, part: int, stroke: Vector2, lethal: bool) -> void:
@@ -3519,13 +4322,31 @@ func _spawn_posed_fragment(indices: PackedInt32Array, part: int, stroke: Vector2
 	var lowest_y := INF
 	var cells: Dictionary = {}
 	var pose: Transform3D = _part_pose(part)
+	var source_mesh := _fragment_source_mesh(indices.size(), part)
+	var defer_mesh := _budgeted_mesh_update and source_mesh == null
+	var grid_low := _dimensions
+	var grid_high := Vector3i.ZERO
 	for index in indices:
 		var coords: Vector3i = _coords(index)
 		var voxel_point: Vector3 = _point(coords.x, coords.y, coords.z)
 		center += voxel_point
 		lowest_y = minf(lowest_y, (pose * voxel_point).y)
 		cells[coords] = int(_voxels[index])
+		if defer_mesh:
+			grid_low = grid_low.min(coords)
+			grid_high = grid_high.max(coords)
 	center /= float(indices.size())
+	var bounds := AABB()
+	if defer_mesh:
+		var origin := _point(0, 0, 0) - center
+		var half := Vector3.ONE * _cell * 0.5
+		var low := (origin + Vector3(grid_low) * _cell) - half
+		var high := (origin + Vector3(grid_high) * _cell) + half
+		bounds = AABB(low, high - low)
+	_attach_posed_fragment(cells, pose, center, lowest_y, stroke, lethal, source_mesh, {}, bounds)
+
+
+func _attach_posed_fragment(cells: Dictionary, pose: Transform3D, center: Vector3, lowest_y: float, stroke: Vector2, lethal: bool, source_mesh: ArrayMesh, mesh_data: Dictionary = {}, pending_bounds: AABB = AABB()) -> void:
 	var fragment = DebrisScript.new()
 	fragment.name = "SeveredVoxelChunk"
 	fragment.transform = pose * Transform3D(Basis.IDENTITY, center)
@@ -3549,14 +4370,19 @@ func _spawn_posed_fragment(indices: PackedInt32Array, part: int, stroke: Vector2
 		fragment.velocity = Vector3(side * 1.5 + direction.x * 1.7, 1.6 - direction.y, 2.2 if lethal else 1.1)
 		fragment.spin = Vector3(_rng.randf_range(-1.4, 1.4), _rng.randf_range(-1.1, 1.1), -direction.x * 1.5)
 	add_child(fragment)
+	fragment.configure_voxels(cells, _cell, _body_palette(), _entry_detached_material(), _point(0, 0, 0) - center, source_mesh, -center, mesh_data, pending_bounds)
+	if pending_bounds.has_volume():
+		_detached_mesh_owners.append(fragment)
+
+
+func _fragment_source_mesh(cell_count: int, part: int) -> ArrayMesh:
 	# A detached group is a subset of its pre-cut part. Equal cell counts
 	# therefore prove it contains that entire unchanged mesh, not a damaged
 	# lookalike. Share the immutable surface; cells remain private and any
 	# subsequent cut rebuilds that fragment's own mesh as before.
-	var source_mesh: ArrayMesh = null
-	if _mesh_cell_counts.size() == PART_COUNT and indices.size() == _mesh_cell_counts[part]:
-		source_mesh = _part_meshes[part].mesh as ArrayMesh
-	fragment.configure_voxels(cells, _cell, _body_palette(), _entry_detached_material(), _point(0, 0, 0) - center, source_mesh, -center)
+	if (_body_mesh_job_mask & (1 << part)) == 0 and _mesh_cell_counts.size() == PART_COUNT and cell_count == _mesh_cell_counts[part]:
+		return _part_meshes[part].mesh as ArrayMesh
+	return null
 
 
 func get_cut_particle_debug_state() -> Dictionary:
@@ -3608,14 +4434,216 @@ func _cache_fine_neighbors() -> void:
 
 
 func _fine_components() -> Array[Dictionary]:
+	return _find_fine_components(_voxels.duplicate(), _live_indices, _tags, _fine_neighbors)
+
+
+class FragmentPart extends RefCounted:
+	var part: int
+	var pose: Transform3D
+	var cells: Dictionary = {}
+	var center: Vector3
+	var lowest_y := INF
+	var bounds: AABB
+
+
+class CarrierMeshPlan extends RefCounted:
+	var live := PackedInt32Array()
+	var groups: Array[PackedInt32Array] = []
+	var bounds: Array[AABB] = []
+
+	func build(occupied_indices: PackedInt32Array, part_ids: PackedByteArray, points: PackedVector3Array, cut_indices: PackedInt32Array) -> void:
+		var changed := 0
+		for index in cut_indices:
+			changed |= 1 << part_ids[index]
+		# The connectivity queue used FIFO to discover the remaining hull.
+		# Preserve the live list's original ascending order for later cuts.
+		live = occupied_indices.duplicate()
+		live.sort()
+		for part in range(PART_COUNT):
+			groups.append(PackedInt32Array())
+			bounds.append(AABB())
+		for index in live:
+			var part: int = part_ids[index]
+			if (changed & (1 << part)) == 0:
+				continue
+			var point := points[index]
+			bounds[part] = AABB(point, Vector3.ZERO) if groups[part].is_empty() else bounds[part].expand(point)
+			groups[part].append(index)
+
+
+class CutTopology extends RefCounted:
+	var live: PackedInt32Array
+	var tags: PackedByteArray
+	var neighbors: PackedInt32Array
+	var support_witnesses: PackedInt32Array
+	var dimensions: Vector3i
+	var part_ids: PackedByteArray
+	var points: PackedVector3Array
+	var part_poses: Array[Transform3D] = []
+	var cell_size: float
+	var origin: Vector3
+	var kind: String
+	var was_dead: bool
+	var single_body: bool
+	var stays_connected := false
+	var carrier_mesh_plan: CarrierMeshPlan
+	var groups: Array[Dictionary] = []
+	var fragments: Dictionary = {}
+	var reinforced: PackedByteArray
+	var wear: Dictionary
+	var wear_partition: Dictionary
+
+	func calculate(voxels: PackedByteArray, cut_indices: PackedInt32Array) -> void:
+		if not reinforced.is_empty():
+			wear_partition = VoxelEnemy._split_reinforced_contact(cut_indices,reinforced,wear,tags,support_witnesses)
+			cut_indices = wear_partition.removed
+		if cut_indices.is_empty(): return
+		var remaining := voxels.duplicate()
+		for index in cut_indices:
+			remaining[index] = 0
+		stays_connected = VoxelEnemy._prove_connected_cut(remaining, cut_indices, single_body, dimensions, tags, support_witnesses, neighbors)
+		if not stays_connected:
+			groups = VoxelEnemy._find_fine_components(remaining, live, tags, neighbors)
+			var frame_tags := CORE_TAG | HEAD_TAG | ANCHOR_TAG
+			if kind == "boss_carrier" and not was_dead and groups.size() == 1 and (int(groups[0].flags) & frame_tags) == frame_tags:
+				carrier_mesh_plan = CarrierMeshPlan.new()
+				carrier_mesh_plan.build(groups[0].indices,part_ids,points,cut_indices)
+			_prepare_fragments(voxels)
+
+	func _prepare_fragments(voxels: PackedByteArray) -> void:
+		var retained := VoxelEnemy._retained_fragment_groups(kind, was_dead, groups)
+		var piece_budget := DebrisScript.MAX_VOXEL_PIECES
+		for group_index in range(groups.size()):
+			if retained.has(group_index):
+				continue
+			var indices: PackedInt32Array = groups[group_index].indices
+			# Recutting retained fragments before the body may free a slot.
+			# Bound speculative work by the actor's full cap and let commit
+			# enforce the actual remaining capacity in discovery order.
+			if piece_budget <= 0:
+				break
+			var order := PackedInt32Array()
+			var indices_by_part: Array[PackedInt32Array] = []
+			for part in range(PART_COUNT): indices_by_part.append(PackedInt32Array())
+			for index in indices:
+				var part: int = part_ids[index]
+				if indices_by_part[part].is_empty(): order.append(part)
+				indices_by_part[part].append(index)
+			if order.size() > piece_budget:
+				continue
+			var pieces: Array[FragmentPart] = []
+			for part: int in order:
+				pieces.append(_prepare_fragment_part(part, indices_by_part[part], voxels))
+			fragments[group_index] = pieces
+			piece_budget -= order.size()
+
+	func _prepare_fragment_part(part: int, indices: PackedInt32Array, voxels: PackedByteArray) -> FragmentPart:
+		var piece := FragmentPart.new()
+		var pose := part_poses[part]
+		var center := Vector3.ZERO
+		var lowest_y := INF
+		var grid_low := dimensions
+		var grid_high := Vector3i.ZERO
+		var cells: Dictionary = {}
+		var width := dimensions.x
+		var height := dimensions.y
+		var plane := width * height
+		for index in indices:
+			var coordinate := Vector3i(index % width, (index / width) % height, index / plane)
+			var point := points[index]
+			center += point
+			lowest_y = minf(lowest_y, (pose * point).y)
+			grid_low = grid_low.min(coordinate)
+			grid_high = grid_high.max(coordinate)
+			cells[coordinate] = voxels[index]
+		piece.part = part
+		piece.pose = pose
+		piece.cells = cells
+		piece.center = center / float(indices.size())
+		piece.lowest_y = lowest_y
+		var local_origin := origin - piece.center
+		var half := Vector3.ONE * cell_size * 0.5
+		var low := (local_origin + Vector3(grid_low) * cell_size) - half
+		var high := (local_origin + Vector3(grid_high) * cell_size) + half
+		piece.bounds = AABB(low, high - low)
+		return piece
+
+
+func prepare_cut_topology() -> CutTopology:
+	if not _uses_fine_grid() or bool(get_meta("entry_active", false)):
+		return null
+	var topology := CutTopology.new()
+	topology.live = _live_indices
+	topology.tags = _tags
+	topology.neighbors = _fine_neighbors
+	topology.support_witnesses = _series_support_witnesses
+	topology.reinforced = _reinforced_cells
+	if not _reinforced_cells.is_empty():
+		topology.wear = _reinforced_wear.duplicate()
+	topology.dimensions = _dimensions
+	topology.part_ids = _part_ids
+	topology.points = _cell_points
+	topology.cell_size = _cell
+	topology.origin = _point(0, 0, 0)
+	topology.kind = enemy_kind
+	topology.was_dead = dead
+	for part in range(PART_COUNT):
+		topology.part_poses.append(_part_pose(part))
+	topology.single_body = _single_connected_body and not dead
+	return topology
+
+
+static func _retained_fragment_groups(kind: String, was_dead: bool, groups: Array[Dictionary]) -> PackedInt32Array:
+	var retained := PackedInt32Array()
+	var primary := -1
+	var largest := 0
+	var has_core_base := false
+	var has_head_base := false
+	var series_boss := kind in SeriesScript.BOSSES
+	for group_index in range(groups.size()):
+		var flags: int = groups[group_index].flags
+		var count: int = groups[group_index].indices.size()
+		if kind == "boss":
+			if flags & ANCHOR_TAG and flags & (BOSS_LEFT_REACTOR_TAG | BOSS_RIGHT_REACTOR_TAG):
+				retained.append(group_index)
+		elif series_boss:
+			if flags & CORE_TAG and flags & ANCHOR_TAG and SeriesScript.powered_boss_modules(flags) != 0:
+				retained.append(group_index)
+			if count > largest:
+				primary = group_index
+				largest = count
+		elif kind == "boss_carrier":
+			var frame_tags := CORE_TAG | HEAD_TAG | ANCHOR_TAG
+			if (flags & frame_tags) == frame_tags and count > largest:
+				primary = group_index
+				largest = count
+		else:
+			if flags & CORE_TAG and flags & ANCHOR_TAG:
+				has_core_base = true
+			if flags & HEAD_TAG and flags & ANCHOR_TAG:
+				has_head_base = true
+				primary = group_index
+			if primary < 0 and count > largest:
+				primary = group_index
+				largest = count
+	if series_boss and (was_dead or retained.is_empty()):
+		return PackedInt32Array([primary]) if primary >= 0 else PackedInt32Array()
+	if was_dead or kind == "boss" or series_boss:
+		return retained if not was_dead else PackedInt32Array()
+	if kind == "boss_carrier" or (has_core_base and has_head_base):
+		if primary >= 0:
+			retained.append(primary)
+	return retained
+
+
+static func _find_fine_components(remaining: PackedByteArray, live: PackedInt32Array, tags: PackedByteArray, neighbors: PackedInt32Array) -> Array[Dictionary]:
 	# Clearing a private occupancy copy on enqueue combines the air and
 	# visited checks. The real materials and FIFO discovery order stay intact.
-	var remaining := _voxels.duplicate()
 	# The neighbour cache uses -1 outside the grid. Packed-array indexing
 	# maps it to this empty sentinel so each visit needs one occupancy check.
 	remaining.append(0)
 	var result:Array[Dictionary]=[]
-	for seed in _live_indices:
+	for seed in live:
 		if remaining[seed] == 0:
 			continue
 		# The BFS queue is already the final visitation order; keep one
@@ -3627,31 +4655,31 @@ func _fine_components() -> Array[Dictionary]:
 		while head<queue.size():
 			var current:int=queue[head]
 			head+=1
-			flags|=_tags[current]
+			flags|=tags[current]
 			var base:=current*6
 			# Keep side0..5 and FIFO discovery order while avoiding a per-cell
 			# six-step iterator. Mark on enqueue exactly as in the looped BFS.
-			var adjacent:int=_fine_neighbors[base]
+			var adjacent:int=neighbors[base]
 			if remaining[adjacent] != 0:
 				remaining[adjacent] = 0
 				queue.append(adjacent)
-			adjacent=_fine_neighbors[base+1]
+			adjacent=neighbors[base+1]
 			if remaining[adjacent] != 0:
 				remaining[adjacent] = 0
 				queue.append(adjacent)
-			adjacent=_fine_neighbors[base+2]
+			adjacent=neighbors[base+2]
 			if remaining[adjacent] != 0:
 				remaining[adjacent] = 0
 				queue.append(adjacent)
-			adjacent=_fine_neighbors[base+3]
+			adjacent=neighbors[base+3]
 			if remaining[adjacent] != 0:
 				remaining[adjacent] = 0
 				queue.append(adjacent)
-			adjacent=_fine_neighbors[base+4]
+			adjacent=neighbors[base+4]
 			if remaining[adjacent] != 0:
 				remaining[adjacent] = 0
 				queue.append(adjacent)
-			adjacent=_fine_neighbors[base+5]
+			adjacent=neighbors[base+5]
 			if remaining[adjacent] != 0:
 				remaining[adjacent] = 0
 				queue.append(adjacent)
@@ -3660,30 +4688,36 @@ func _fine_components() -> Array[Dictionary]:
 
 
 func _cut_boundary_stays_connected(cut_indices: PackedInt32Array) -> bool:
+	return _prove_connected_cut(_voxels, cut_indices, _single_connected_body and not dead, _dimensions, _tags, _series_support_witnesses, _fine_neighbors)
+
+
+static func _prove_connected_cut(voxels: PackedByteArray, cut_indices: PackedInt32Array, single_body: bool, dimensions: Vector3i, tags: PackedByteArray, support_witnesses: PackedInt32Array, neighbors: PackedInt32Array) -> bool:
 	# If a previously connected body splits, each new component must touch a
 	# removed cell. A bounded search may prove all those neighbours still
 	# connect. Any inconclusive search falls back to full connectivity.
-	if not _single_connected_body or dead or cut_indices.size() > 384:
+	if not single_body or cut_indices.size() > 384:
 		return false
-	var low := _dimensions
+	var low := dimensions
 	var high := Vector3i.ZERO
 	for index in cut_indices:
-		if _tags[index] != 0:
+		# An untagged remote load-bearing cell can still power a support. Its
+		# cached witness remains valid while it survives in the sole component.
+		if tags[index] != 0 or index in support_witnesses:
 			return false
-		var coordinate := _coords(index)
+		var coordinate := Vector3i(index % dimensions.x, (index / dimensions.x) % dimensions.y, index / (dimensions.x * dimensions.y))
 		low = low.min(coordinate)
 		high = high.max(coordinate)
 	var padding := Vector3i(3,3,3)
 	low -= padding
 	high += padding
 	var marks := PackedByteArray()
-	marks.resize(_voxels.size())
+	marks.resize(voxels.size())
 	var seed := -1
 	var boundary_count := 0
 	for index in cut_indices:
 		for side in range(6):
-			var adjacent: int = _fine_neighbors[index*6+side]
-			if adjacent >= 0 and _voxels[adjacent] != 0 and marks[adjacent] == 0:
+			var adjacent: int = neighbors[index*6+side]
+			if adjacent >= 0 and voxels[adjacent] != 0 and marks[adjacent] == 0:
 				marks[adjacent] = 1
 				seed = adjacent
 				boundary_count += 1
@@ -3697,10 +4731,10 @@ func _cut_boundary_stays_connected(cut_indices: PackedInt32Array) -> bool:
 		var current := queue[head]
 		head += 1
 		for side in range(6):
-			var adjacent: int = _fine_neighbors[current*6+side]
-			if adjacent < 0 or _voxels[adjacent] == 0 or marks[adjacent] == 2:
+			var adjacent: int = neighbors[current*6+side]
+			if adjacent < 0 or voxels[adjacent] == 0 or marks[adjacent] == 2:
 				continue
-			var coordinate := _coords(adjacent)
+			var coordinate := Vector3i(adjacent % dimensions.x, (adjacent / dimensions.x) % dimensions.y, adjacent / (dimensions.x * dimensions.y))
 			if coordinate.x < low.x or coordinate.y < low.y or coordinate.z < low.z or coordinate.x > high.x or coordinate.y > high.y or coordinate.z > high.z:
 				continue
 			if marks[adjacent] == 1:
@@ -3713,12 +4747,17 @@ func _cut_boundary_stays_connected(cut_indices: PackedInt32Array) -> bool:
 func _build_fine_mesh(indices: PackedInt32Array, origin: Vector3, membership: Dictionary) -> ArrayMesh:
 	# Merge only adjacent coplanar faces with the same material and body part.
 	# Occupancy, visible stair steps and every actual cut face remain identical.
-	var surface:=SurfaceTool.new()
-	surface.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var face_count:=0
+	var vertices := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var colors := PackedColorArray()
+	var normal_run := PackedVector3Array()
+	var color_run := PackedColorArray()
 	var palette := _body_palette()
 	var palette_size := palette.size()
+	var check_membership := not membership.is_empty()
+	var conceal_cavity := not indices.is_empty() and (_hollow_intact_parts & (1 << _part_ids[indices[0]])) != 0
 	for side in range(6):
+		var side_start := vertices.size()
 		var axis:int=side/2
 		var u:int=1 if axis==0 else 0
 		var v:int=2 if axis<2 else 1
@@ -3730,19 +4769,22 @@ func _build_fine_mesh(indices: PackedInt32Array, origin: Vector3, membership: Di
 		var layers:Dictionary={}
 		for index in indices:
 			var adjacent:int=_fine_neighbors[index*6+side]
-			if adjacent>=0 and _voxels[adjacent]!=0 and (membership.is_empty() or membership.has(adjacent)):
+			# Removed interior cells were originally surrounded by this same
+			# part. The untouched shell needs only its authored render faces.
+			if conceal_cavity and adjacent >= 0 and _voxels[adjacent] == 0 and _cell_points[adjacent] != Vector3.ZERO:
+				continue
+			if adjacent>=0 and _voxels[adjacent]!=0 and (not check_membership or membership.has(adjacent)):
 				continue
 			var p:=_coords(index)
 			var key:int=p[axis]*palette_size+int(_voxels[index])
 			if not layers.has(key): layers[key]={}
 			layers[key][p[u]+p[v]*row]=true
-		surface.set_normal(normal)
 		for code:int in layers:
+			var layer_start := vertices.size()
 			var mask:Dictionary=layers[code]
 			var layer:int=code/palette_size
 			var color:Color=palette[code%palette_size]
 			var tint:=Color(color.r*shade,color.g*shade,color.b*shade,1.0)
-			surface.set_color(tint)
 			for key:int in mask.keys():
 				if not mask.has(key): continue
 				var x:int=key%row
@@ -3771,13 +4813,25 @@ func _build_fine_mesh(indices: PackedInt32Array, origin: Vector3, membership: Di
 				var b:=bitangent*float(height)*_cell*0.5
 				var upper_right := centre+a+b
 				var lower_left := centre-a-b
-				surface.add_vertex(upper_right)
-				surface.add_vertex(centre+a-b)
-				surface.add_vertex(lower_left)
-				surface.add_vertex(upper_right)
-				surface.add_vertex(lower_left)
-				surface.add_vertex(centre-a+b)
-				face_count+=1
-	if face_count==0: return null
-	return surface.commit()
+				vertices.append(upper_right)
+				vertices.append(centre+a-b)
+				vertices.append(lower_left)
+				vertices.append(upper_right)
+				vertices.append(lower_left)
+				vertices.append(centre-a+b)
+			color_run.resize(vertices.size()-layer_start)
+			color_run.fill(tint)
+			colors.append_array(color_run)
+		normal_run.resize(vertices.size()-side_start)
+		normal_run.fill(normal)
+		normals.append_array(normal_run)
+	if vertices.is_empty(): return null
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_COLOR] = colors
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
+	return mesh
 

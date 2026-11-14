@@ -32,9 +32,13 @@ const LETTERBOX_HEIGHT := 88.0
 const CUT_SHAKE_LIFETIME := 0.28
 const REFLECT_KICK_LIFETIME := 0.54
 const CUT_POPUP_LIFETIME := 0.55
+const ADAPTIVE_SLASH_LIFETIME := 1.27
+const SLASH_STAMP_EXIT_TAIL := 0.34
+const ADAPTIVE_SLASH_INK := preload("res://assets/adaptive_slash_kanji.png")
 const NUMBER_GLYPH_SIZE := 96
 const POPUP_ECHOES := 8
-const POPUP_QUAD := [Vector2.ZERO,Vector2.RIGHT,Vector2.ONE,Vector2.DOWN]
+const QUAD_CORNERS := [Vector2.ZERO,Vector2.RIGHT,Vector2.ONE,Vector2.DOWN]
+const SLASH_QUAD_INDICES := [0,1,2,0,2,3]
 const POPUP_NEAR := [Vector2(255,195),Vector2(106,365),Vector2(249,532)]
 const POPUP_VANISH := [Vector2(520,344),Vector2(515,365),Vector2(510,416)]
 const POPUP_SPACING := [0.38,0.29,0.38]
@@ -46,12 +50,16 @@ var _number_font: FontVariation
 var _title_font: FontVariation
 var _number_transform := Transform2D.IDENTITY
 var _popup_canvas: Node2D
+var _adaptive_slash_canvas: Node2D
 var _popup_glyphs: Array[Dictionary] = []
 var _animation_time := 0.0
 var _letterbox := 0.0
 var _cut_shake_age := CUT_SHAKE_LIFETIME
 var _cut_shake_force := 0.0
 var _reflect_kick_age := REFLECT_KICK_LIFETIME
+var _adaptive_slash_age := ADAPTIVE_SLASH_LIFETIME
+var _slash_stamp_exit_age := ADAPTIVE_SLASH_LIFETIME
+var _shown_slash_stamp_session := 0
 var _trails: Array[Dictionary] = []
 var _last_path := PackedVector2Array()
 var _last_blade_alpha := 0.0
@@ -84,16 +92,52 @@ var _store_preview: SubViewport
 
 
 func _ready() -> void:
-	_font = ThemeDB.fallback_font
+	_font = Locale.ui_font(Locale.current)
 	_number_font = FontVariation.new()
-	_number_font.base_font = _font
+	_number_font.base_font = ThemeDB.fallback_font
 	_number_font.variation_embolden = 0.75
 	_title_font = FontVariation.new()
 	_title_font.base_font = _font
 	_title_font.variation_embolden = 0.22
+	_prepare_adaptive_slash()
 	_prepare_popup_digits()
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+
+func _prepare_adaptive_slash() -> void:
+	var shader := Shader.new()
+	shader.code = """
+shader_type canvas_item;
+render_mode unshaded;
+varying vec3 projected_uv;
+varying float opacity;
+varying float afterimage;
+void vertex() {
+	projected_uv = vec3(UV, COLOR.r);
+	opacity = COLOR.a;
+	afterimage = COLOR.g;
+}
+void fragment() {
+	vec2 uv = projected_uv.xy / projected_uv.z;
+	vec2 edge = TEXTURE_PIXEL_SIZE * 4.0;
+	float ink = texture(TEXTURE, uv).a;
+	float rim = max(max(texture(TEXTURE, uv + vec2(edge.x, 0.0)).a,
+		texture(TEXTURE, uv - vec2(edge.x, 0.0)).a),
+		max(texture(TEXTURE, uv + vec2(0.0, edge.y)).a,
+		texture(TEXTURE, uv - vec2(0.0, edge.y)).a));
+	vec3 paper = mix(vec3(1.0), vec3(0.79, 0.94, 1.0), smoothstep(0.36, 1.0, uv.y));
+	vec3 tint = mix(paper, vec3(0.34, 0.79, 1.0), afterimage);
+	COLOR = vec4(mix(vec3(0.04, 0.14, 0.23), tint, smoothstep(0.0, 0.89, ink)),
+		max(ink, rim * 0.46) * opacity);
+}
+"""
+	var material := ShaderMaterial.new()
+	material.shader = shader
+	_adaptive_slash_canvas = Node2D.new()
+	_adaptive_slash_canvas.name = "AdaptiveSlashPerspective"
+	_adaptive_slash_canvas.material = material
+	add_child(_adaptive_slash_canvas)
 
 
 func _prepare_popup_digits() -> void:
@@ -145,6 +189,11 @@ func _process(delta: float) -> void:
 	_letterbox = move_toward(_letterbox,1.0 if cutting else 0.0,real_delta/(0.17 if cutting else 0.22))
 	_cut_shake_age = minf(CUT_SHAKE_LIFETIME,_cut_shake_age+real_delta)
 	_reflect_kick_age = minf(REFLECT_KICK_LIFETIME,_reflect_kick_age+real_delta)
+	_adaptive_slash_age = minf(ADAPTIVE_SLASH_LIFETIME,_adaptive_slash_age+real_delta)
+	if _slash_stamp_exit_age < SLASH_STAMP_EXIT_TAIL:
+		_slash_stamp_exit_age += real_delta
+		if _slash_stamp_exit_age >= SLASH_STAMP_EXIT_TAIL:
+			_adaptive_slash_age = ADAPTIVE_SLASH_LIFETIME
 	for index in range(_trails.size() - 1, -1, -1):
 		_trails[index].age += real_delta
 		if float(_trails[index].age) >= 0.075:
@@ -164,6 +213,10 @@ func _process(delta: float) -> void:
 
 
 func set_snapshot(data: Dictionary) -> void:
+	var localized_font := Locale.ui_font(Locale.current)
+	if _font != localized_font:
+		_font = localized_font
+		_title_font.base_font = _font
 	var state := str(data.get("state","menu"))
 	var previous_state := str(_snapshot.get("state","menu"))
 	if state != previous_state:
@@ -181,6 +234,16 @@ func set_snapshot(data: Dictionary) -> void:
 	else:
 		_cut_shake_age = CUT_SHAKE_LIFETIME
 		_reflect_kick_age = REFLECT_KICK_LIFETIME
+	var stamp_session := int(data.get("slash_stamp_session",0))
+	if state != "playing":
+		_adaptive_slash_age = ADAPTIVE_SLASH_LIFETIME
+		_slash_stamp_exit_age = ADAPTIVE_SLASH_LIFETIME
+	elif stamp_session != 0 and stamp_session != _shown_slash_stamp_session:
+		_shown_slash_stamp_session = stamp_session
+		_adaptive_slash_age = 0.0
+		_slash_stamp_exit_age = ADAPTIVE_SLASH_LIFETIME
+	elif stamp_session == 0 and int(_snapshot.get("slash_stamp_session",0)) != 0 and _adaptive_slash_age < ADAPTIVE_SLASH_LIFETIME:
+		_slash_stamp_exit_age = 0.0
 	_snapshot = data
 	var alpha := float(data.get("blade_alpha", 0.0))
 	var path: PackedVector2Array = data.get("blade_path", PackedVector2Array())
@@ -222,6 +285,7 @@ func set_snapshot(data: Dictionary) -> void:
 
 func _draw() -> void:
 	RenderingServer.canvas_item_clear(_popup_canvas.get_canvas_item())
+	RenderingServer.canvas_item_clear(_adaptive_slash_canvas.get_canvas_item())
 	if _font == null or size.x < 1.0 or size.y < 1.0:
 		return
 	var scale_factor := size / REFERENCE_SIZE
@@ -243,6 +307,7 @@ func _draw() -> void:
 		_draw_contact(scale_factor)
 		_draw_combat_messages()
 		_draw_cut_counter(scale_factor)
+		_draw_adaptive_slash(scale_factor)
 		_draw_held_cut_popups(scale_factor)
 		_draw_tutorial(scale_factor)
 		_draw_weapon_trial()
@@ -473,6 +538,48 @@ func _draw_cut_counter(scale_factor: Vector2) -> void:
 	draw_set_transform_matrix(base_transform)
 	_text_right(Vector2(1243,71),Locale.text("%02d 斩断")%int(_snapshot.get("kills",0)),11,Color(ASH,1.0-smoothstep(0.0,0.35,kick)))
 
+func _draw_adaptive_slash(scale_factor: Vector2) -> void:
+	if _adaptive_slash_age >= ADAPTIVE_SLASH_LIFETIME: return
+	var age := _adaptive_slash_age
+	var exit := smoothstep(0.86,ADAPTIVE_SLASH_LIFETIME,age)
+	if _slash_stamp_exit_age < SLASH_STAMP_EXIT_TAIL:
+		exit = maxf(exit,smoothstep(0.09,SLASH_STAMP_EXIT_TAIL,_slash_stamp_exit_age))
+	if exit >= 1.0: return
+	var arrival := pow(clampf(age/0.065,0.0,1.0),1.6)
+	var settle := smoothstep(0.065,0.20,age)
+	var recoil := arrival-settle
+	var depth := 1.23+0.91*(1.0-arrival)-0.12*recoil+0.29*exit
+	var roll := -0.23*(1.0-arrival)+0.072*recoil-0.10*exit
+	var offset := Vector2(256,-121)*(1.0-arrival)+Vector2(-57,8)*recoil+Vector2(55,-32)*exit
+	var alpha := smoothstep(0.0,0.043,age)*(1.0-exit)
+	var impact := smoothstep(0.029,0.064,age)*(1.0-smoothstep(0.072,0.20,age))*(1.0-exit)
+	if impact > 0.0:
+		var stroke_from := Vector2(850,486)+offset*0.4
+		var stroke_to := Vector2(1272,116)+offset*0.22
+		draw_line(stroke_from,stroke_to,Color(0.29,0.68,1.0,0.16*impact),18.0,true)
+		draw_line(stroke_from,stroke_to,Color(0.76,0.94,1.0,0.67*impact),2.0,true)
+		_draw_adaptive_slash_plane(scale_factor,depth+0.32,roll-0.19,offset+Vector2(69,-32),0.57*impact,1.0)
+		_draw_adaptive_slash_plane(scale_factor,depth+0.15,roll-0.10,offset+Vector2(25,-15),0.29*impact,1.0)
+	_draw_adaptive_slash_plane(scale_factor,depth,roll,offset,alpha,0.0)
+
+
+func _draw_adaptive_slash_plane(scale_factor: Vector2, depth: float, roll: float, offset: Vector2, opacity: float, afterimage: float) -> void:
+	var points := PackedVector2Array()
+	var uvs := PackedVector2Array()
+	var colors := PackedColorArray()
+	for corner: Vector2 in QUAD_CORNERS:
+		var local := (corner*2.0-Vector2.ONE)*Vector2(151.0,278.0)
+		var plane := Vector2(405.0,62.0)+local.rotated(roll)
+		var inv_z := 1.0/(depth+0.60*(0.5-corner.x))
+		points.append((Vector2(640,275)+offset+plane*inv_z)*scale_factor)
+		# Pass reciprocal depth through the color so UVs project continuously across both triangles.
+		var weight := 0.75*inv_z
+		uvs.append(corner*weight)
+		colors.append(Color(weight,afterimage,0.0,opacity))
+	RenderingServer.canvas_item_add_triangle_array(_adaptive_slash_canvas.get_canvas_item(),
+		PackedInt32Array(SLASH_QUAD_INDICES),points,colors,uvs,PackedInt32Array(),PackedFloat32Array(),ADAPTIVE_SLASH_INK.get_rid())
+
+
 func _draw_held_cut_popups(scale_factor: Vector2) -> void:
 	if not bool(_setting("cut_popups",true)): return
 	var popups: Array = _snapshot.get("cut_popups",[])
@@ -513,7 +620,7 @@ func _draw_held_cut_popups(scale_factor: Vector2) -> void:
 				var batch: Dictionary = geometry[texture]
 				var base: int = batch.points.size()
 				var uv: Rect2 = glyph.uv
-				for corner: Vector2 in POPUP_QUAD:
+				for corner: Vector2 in QUAD_CORNERS:
 					var cell: Vector2 = glyph.offset+glyph.size*corner
 					var glyph_x := (pen+cell.x)/width-0.5
 					var glyph_y := (cell.y+37.0)/78.0
@@ -557,17 +664,75 @@ func _draw_tutorial(scale_factor: Vector2) -> void:
 			var corner: Vector2 = target+direction*22.0
 			draw_line(corner,corner-Vector2(direction.x*7.0,0),Color(UI_PAPER,0.75),1.5,true)
 			draw_line(corner,corner-Vector2(0,direction.y*7.0),Color(UI_PAPER,0.75),1.5,true)
-	var panel := Rect2(35,102,446,151)
-	var alpha := lerpf(1.0,0.20,_hilt_clearance(panel))
-	draw_rect(panel,Color(UI_INK,0.88*alpha))
-	draw_line(panel.position,panel.position+Vector2(52,0),Color(MENU_RED,alpha),3.0)
-	var title := str(lesson.get("title",""))
-	_title_text(Vector2(52,139),title,25,Color(UI_PAPER,alpha))
-	_text_right(Vector2(464,137),"%d / %d"%[int(lesson.get("step",1)),int(lesson.get("total",1))],13,Color(MENU_MUTED,alpha))
-	var prompt := Locale.text(str(lesson.get("prompt","")))
-	draw_multiline_string(_font,Vector2(52,173),prompt,HORIZONTAL_ALIGNMENT_LEFT,414,17,2,Color(UI_PAPER,alpha))
+	var checks: Array = lesson.get("checks",[])
+	var progress := str(lesson.get("progress",""))
+	var panel := Rect2(35,102,453,149.0+float(checks.size())*23.0+(23.0 if not progress.is_empty() else 0.0))
+	var alpha := lerpf(1.0,0.27,_hilt_clearance(panel))
+	var step := int(lesson.get("step",1))
+	var total := maxi(1,int(lesson.get("total",1)))
+	var accent := CYAN if bool(lesson.get("completed",false)) else UI_ACCENT
+	draw_colored_polygon(_menu_card_points(panel),Color(UI_INK,0.94*alpha))
+	for index in range(total):
+		var span := 420.0/total
+		var bar := Rect2(52.0+float(index)*span,111.0,span-4.0,2.0)
+		draw_rect(bar,Color(accent,alpha*(1.0 if index < step else 0.19)))
+	_title_text(Vector2(52,147),str(lesson.get("title","")),25,Color(UI_PAPER,alpha),345)
+	_text_right(Vector2(470,143),"%02d / %02d"%[step,total],13,Color(MENU_MUTED,alpha))
+	_text(Vector2(52,178),str(lesson.get("prompt","")),18,Color(UI_PAPER,alpha),417)
 	var detail := Locale.text(str(lesson.get("detail","")))
-	draw_multiline_string(_font,Vector2(52,211),detail,HORIZONTAL_ALIGNMENT_LEFT,414,14,3,Color(MENU_MUTED,alpha))
+	var detail_lines := detail.split("\n")
+	for index in detail_lines.size():
+		_text(Vector2(52,205.0+float(index)*19.0),detail_lines[index],14,Color(MENU_MUTED,alpha),417)
+	if not checks.is_empty() or not progress.is_empty():
+		draw_line(Vector2(52,244),Vector2(470,244),Color(UI_PAPER,0.15*alpha))
+	var done := int(lesson.get("check_count",0))
+	for index in checks.size():
+		var line_y := 264.0+float(index)*23.0
+		var reached := index < done
+		var tone := CYAN if reached else (UI_PAPER if index == done else MENU_MUTED)
+		var marker := Vector2(59,line_y-5)
+		if reached:
+			draw_polyline(PackedVector2Array([marker+Vector2(-4,0),marker+Vector2(-1,3),marker+Vector2(5,-4)]),Color(tone,alpha),1.8,true)
+		else:
+			draw_arc(marker,4,0.0,TAU,16,Color(accent if index == done else tone,alpha),1.5,true)
+		_text(Vector2(75,line_y),str(checks[index]),14,Color(tone,alpha),395)
+	if not progress.is_empty():
+		_text(Vector2(52,264.0+float(checks.size())*23.0),progress,14,Color(accent,alpha),417)
+	if bool(lesson.get("sheath_hint",false)):
+		_draw_tutorial_sheath(lesson.get("sheath",{}),scale_factor)
+
+
+func _draw_tutorial_sheath(signal_data: Dictionary, scale_factor: Vector2) -> void:
+	var level := float(signal_data.get("level",0.0))
+	var kind := str(signal_data.get("kind",""))
+	var urgent := kind == "parry" or (kind.is_empty() and level > 1.0)
+	var breathing := kind == "breath" or (kind.is_empty() and level > 0.0 and not urgent)
+	var tone := Color("ff7454") if urgent else (Color("ff5c55") if breathing else Color("bfb5b1"))
+	var label := "红灯高亮 · 准备弹反" if urgent else ("红灯呼吸 · 敌人可斩" if breathing else "观察刀鞘 · 等待信号")
+	var panel := Rect2(887,302,355,78)
+	var target := Vector2(signal_data.get("position",Vector2.INF))/scale_factor
+	if target.is_finite() and Rect2(27,91,1226,579).has_point(target):
+		var dock := Vector2(clampf(target.x,panel.position.x+50.0,panel.end.x-30.0),panel.end.y)
+		var radius := 26.0 if urgent else (17.0+5.0*level if breathing else 15.0)
+		var line_end := target+(dock-target).normalized()*(radius+2.0)
+		var elbow := Vector2(dock.x,lerpf(dock.y,line_end.y,0.52))
+		var line := PackedVector2Array([dock,elbow,line_end])
+		draw_polyline(line,Color(INK,0.91),4.0,true)
+		draw_polyline(line,Color(tone,0.96),1.5,true)
+		for index in 4:
+			var angle := float(index)*TAU/4.0+0.20
+			draw_arc(target,radius,angle,angle+1.06,13,Color(INK,0.88),5.0,true)
+			draw_arc(target,radius,angle,angle+1.06,13,tone,2.5 if urgent else 1.8,true)
+		if urgent:
+			draw_arc(target,radius+7.0,0.0,TAU,36,Color(tone,0.55),2.0,true)
+	draw_colored_polygon(_menu_card_points(panel),Color(UI_INK,0.97))
+	draw_rect(Rect2(panel.position,Vector2(3,panel.size.y)),tone)
+	var lamp_color := Color(tone,1.0 if urgent else 0.46+0.52*minf(level,1.0))
+	for offset in [-6.0,6.0]:
+		draw_line(Vector2(908,341+offset),Vector2(937,341+offset),Color(lamp_color,0.20),10.0,true)
+		draw_line(Vector2(908,341+offset),Vector2(937,341+offset),lamp_color,3.0 if urgent else 2.0,true)
+	_text(Vector2(951,332),"刀鞘信号",13,MENU_MUTED,267)
+	_text(Vector2(951,359),label,18,Color(UI_PAPER,1.0),271)
 
 
 func _draw_weapon_trial() -> void:
@@ -760,6 +925,9 @@ func _draw_settings_page() -> void:
 	draw_circle(track.position + Vector2(track.size.x * volume, 2), 7.0, UI_PAPER, true, -1.0, true)
 	_text(Vector2(88, 351), "画面", 17, MENU_MUTED)
 	_text(Vector2(728, 351), "语言", 17, MENU_MUTED)
+	if not bool(_setting("adaptive_slowdown",true)):
+		draw_rect(Rect2(88,619,3,20),Color(1.0,0.65,0.30))
+		_text(Vector2(103,634),"关闭后，长斩时更容易感到卡顿。",15,Color(1.0,0.73,0.43),565)
 
 
 func _store_weapon() -> Dictionary:
@@ -833,11 +1001,12 @@ func _ui_buttons() -> Array[Dictionary]:
 		buttons.append(_ui_button(&"back", "返回", "", Rect2(968, 579, 224, 54)))
 	elif _ui_page == "settings":
 		buttons.append(_ui_button(&"volume", "主音量", "", MENU_VOLUME_RECT, float(_setting("volume", 1.0)), "slider"))
-		for index in range(4):
-			var action: StringName = [&"fullscreen", &"vsync", &"msaa", &"cut_popups"][index]
-			var enabled := bool(_setting(str(action), true))
-			var label: String = ["全屏", "垂直同步", "4× 抗锯齿", "长斩透视跳字"][index]
-			buttons.append(_ui_button(action, label, "开启" if enabled else "关闭", Rect2(88, 369 + float(index) * 64.0, 588, 54), not enabled, "toggle"))
+		var toggles := [[&"fullscreen","全屏",true], [&"vsync","垂直同步",true], [&"msaa","4× 抗锯齿",true],
+			[&"cut_popups","长斩透视跳字",true], [&"adaptive_slowdown","长斩自适应慢放",true]]
+		for index in range(toggles.size()):
+			var toggle: Array = toggles[index]
+			var enabled := bool(_setting(str(toggle[0]),toggle[2]))
+			buttons.append(_ui_button(toggle[0], toggle[1], "开启" if enabled else "关闭", Rect2(88,369+float(index)*50.0,588,44), not enabled,"toggle"))
 		var language := str(_setting("language",Locale.DEFAULT))
 		for index in Locale.LANGUAGES.size():
 			var code: String = Locale.LANGUAGES[index]
@@ -930,7 +1099,12 @@ func _draw_ui_buttons() -> void:
 			if not str(button.subtitle).is_empty():
 				_text_center(rect.get_center()+Vector2(0,17),str(button.subtitle),12,MENU_MUTED)
 			continue
-		_text(rect.position + Vector2(20, rect.size.y * 0.5 + 8), str(button.label), 24 if primary else 20, label_color,rect.size.x-(150.0 if kind in ["weapon","toggle"] else 62.0))
+		var label_at := rect.position + Vector2(20, rect.size.y * 0.5 + 8)
+		if kind == "language":
+			var language_font := Locale.ui_font(str(button.value))
+			draw_string(language_font,label_at,str(button.label),HORIZONTAL_ALIGNMENT_LEFT,-1,20,label_color)
+		else:
+			_text(label_at,str(button.label),24 if primary else 20,label_color,rect.size.x-(150.0 if kind in ["weapon","toggle"] else 62.0))
 		if kind == "toggle":
 			_draw_menu_toggle(rect, not bool(button.value), str(button.subtitle))
 		elif kind == "weapon":

@@ -20,6 +20,71 @@ const CUT_PARTICLE_IMPULSE_MULTIPLIER := 1.80
 const CUT_PARTICLE_LIFETIME_MULTIPLIER := 1.15
 const HELD_CUT_BURST_MULTIPLIER := 1.35
 
+# Continuous input may produce dozens of short segments in one gesture.
+# Bin their conservative bounds along the longest screen axis, then keep the
+# exact distance test for every segment that can reach the projected cell.
+class CutPathTest extends RefCounted:
+	var points: PackedVector2Array
+	var segments: PackedInt32Array
+	var bounds: Array[Rect2] = []
+	var coverage := Rect2()
+	var _axis := 0
+	var _origin := 0.0
+	var _bin_scale := 0.0
+	var _bins: Array[PackedInt32Array] = []
+	var _all_candidates := PackedInt32Array()
+
+	func _init(path: PackedVector2Array, relevant: PackedInt32Array, band: float) -> void:
+		points = path
+		segments = relevant
+		for segment in segments:
+			var start := points[segment]
+			var end := points[segment + 1]
+			# Right and bottom Rect2 edges are exclusive, even at exact contact.
+			var rect := Rect2(start.min(end), (end - start).abs()).grow(band + 0.001)
+			coverage = rect if bounds.is_empty() else coverage.merge(rect)
+			_all_candidates.append(bounds.size())
+			bounds.append(rect)
+		if segments.size() < 12 or not coverage.is_finite():
+			return
+		_axis = 0 if coverage.size.x >= coverage.size.y else 1
+		var bin_count := clampi(segments.size() / 2, 6, 48)
+		_origin = coverage.position[_axis]
+		_bin_scale = float(bin_count) / coverage.size[_axis]
+		for i in range(bin_count):
+			_bins.append(PackedInt32Array())
+		for i in range(bounds.size()):
+			for bin in range(_bin(bounds[i].position[_axis]), _bin(bounds[i].end[_axis]) + 1):
+				_bins[bin].append(i)
+
+	func _bin(coordinate: float) -> int:
+		return clampi(floori((coordinate - _origin) * _bin_scale), 0, _bins.size() - 1)
+
+	func contains(screen: Vector2, band_squared: float) -> bool:
+		if not coverage.has_point(screen):
+			return false
+		var candidates := _all_candidates if _bins.is_empty() else _bins[_bin(screen[_axis])]
+		for i: int in candidates:
+			if bounds[i].has_point(screen):
+				var segment := segments[i]
+				if Geometry2D.get_closest_point_to_segment(screen, points[segment], points[segment + 1]).distance_squared_to(screen) <= band_squared:
+					return true
+		return false
+
+	func overlaps(rect: Rect2) -> bool:
+		if not coverage.intersects(rect, true):
+			return false
+		if _bins.is_empty():
+			for segment_bounds in bounds:
+				if segment_bounds.intersects(rect, true):
+					return true
+			return false
+		for bin in range(_bin(rect.position[_axis]), _bin(rect.end[_axis]) + 1):
+			for i in _bins[bin]:
+				if bounds[i].intersects(rect, true):
+					return true
+		return false
+
 static var _cut_particle_cube: BoxMesh
 # Legacy resource names remain for review tools; both batches now draw solids.
 static var _cut_particle_halo: BoxMesh
@@ -38,21 +103,32 @@ var _origin := Vector3.ZERO
 var _material: Material
 var _visual: MeshInstance3D
 var _bounds := AABB()
-var _bulk_vertices := PackedVector3Array()
-var _bulk_normals := PackedVector3Array()
-var _bulk_colors := PackedColorArray()
-var _face_normals: Array[PackedVector3Array] = []
-var _face_colors: Array = []
+var _initial_mesh_job: InitialMeshJob
+var _initial_mesh_task := -1
+var _initial_mesh_dirty := false
 
 
-func configure_voxels(source_cells: Dictionary, size: float, colors: Array[Color], material: Material, origin: Vector3, source_mesh: ArrayMesh = null, mesh_translation: Vector3 = Vector3.ZERO) -> void:
+func configure_voxels(source_cells: Dictionary, size: float, colors: Array[Color], material: Material, origin: Vector3, source_mesh: ArrayMesh = null, mesh_translation: Vector3 = Vector3.ZERO, mesh_data: Dictionary = {}, pending_bounds: AABB = AABB()) -> void:
+	_discard_initial_mesh()
 	cells = source_cells.duplicate()
 	cell_size = size
 	palette = colors
 	_material = material
 	_origin = origin
 	set_meta("voxel_piece", true)
-	if source_mesh == null:
+	if not mesh_data.is_empty():
+		_apply_fragment_mesh(mesh_data)
+	elif pending_bounds.has_volume():
+		_bounds = pending_bounds
+		source_cells.make_read_only()
+		_initial_mesh_job = InitialMeshJob.new()
+		_initial_mesh_job.cells = source_cells
+		_initial_mesh_job.cell_size = cell_size
+		_initial_mesh_job.palette = palette
+		_initial_mesh_job.origin = _origin
+		_initial_mesh_dirty = false
+		_initial_mesh_task = WorkerThreadPool.add_task(_initial_mesh_job.run, true, "Build detached voxel surface")
+	elif source_mesh == null:
 		_rebuild()
 	else:
 		_ensure_visual()
@@ -62,6 +138,31 @@ func configure_voxels(source_cells: Dictionary, size: float, colors: Array[Color
 		_bounds = AABB(source_bounds.position+mesh_translation,source_bounds.size)
 		_visual.visible = true
 		set_meta("shared_intact_mesh",true)
+
+
+func service_initial_mesh() -> bool:
+	if _initial_mesh_task < 0:
+		return true
+	if not WorkerThreadPool.is_task_completed(_initial_mesh_task):
+		return false
+	WorkerThreadPool.wait_for_task_completion(_initial_mesh_task)
+	_initial_mesh_task = -1
+	if not _initial_mesh_dirty and not is_queued_for_deletion():
+		_apply_fragment_mesh(_initial_mesh_job.result)
+	_initial_mesh_job = null
+	return true
+
+
+func _discard_initial_mesh() -> void:
+	if _initial_mesh_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_initial_mesh_task)
+		_initial_mesh_task = -1
+		_initial_mesh_job = null
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		_discard_initial_mesh()
 
 
 func get_voxel_count() -> int:
@@ -119,17 +220,13 @@ func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blad
 	var particle_sources := PackedVector3Array()
 	var world := global_transform
 	var band_squared := band * band
+	var path_test := CutPathTest.new(points, segments, band)
 	for coordinate: Vector3i in cells:
 		var world_point := world * _cell_point(coordinate)
 		if camera.is_position_behind(world_point):
 			continue
 		var projected := camera.unproject_position(world_point)
-		var intersects: bool = not regions.is_empty() and point_in_sweep(projected, regions, band_squared)
-		for segment in segments:
-			if Geometry2D.get_closest_point_to_segment(projected, points[segment], points[segment + 1]).distance_squared_to(projected) <= band_squared:
-				intersects = true
-				break
-		if intersects:
+		if path_test.contains(projected, band_squared) or (not regions.is_empty() and point_in_sweep(projected, regions, band_squared)):
 			removed.append(coordinate)
 			particle_sources.append(world_point)
 	if removed.is_empty():
@@ -139,6 +236,7 @@ func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blad
 	emit_cut_particles(get_parent(), camera, particle_sources, stroke, cell_size, "debris")
 	for coordinate in removed:
 		cells.erase(coordinate)
+	_initial_mesh_dirty = true
 	if bool(get_parent().get_meta("flythrough_enabled", false)):
 		velocity += Vector3(stroke_direction.x * 2.8, -stroke_direction.y * 1.5 + 0.6, 2.5)
 		spin += Vector3(0.8, 0.35, -stroke_direction.x * 1.6)
@@ -271,6 +369,11 @@ class CutVoxelBurst extends Node3D:
 	var _draw_view_height := 1.0
 	var _tail_orientation := Basis.from_euler(Vector3(0.35, 0.60, 0.20))
 	var _hidden_pose := Transform3D(Basis.IDENTITY.scaled(Vector3.ZERO), Vector3.ZERO)
+	var _core_buffer: PackedFloat32Array
+	var _halo_buffer: PackedFloat32Array
+	# All-zero 3D transforms hide unopened slots. Supply both buffers once
+	# instead of sending two rendering-server updates for each empty slot.
+	static var _empty_instance_buffer := PackedFloat32Array()
 
 	func _ready() -> void:
 		random.randomize()
@@ -278,10 +381,11 @@ class CutVoxelBurst extends Node3D:
 		set_meta("cut_particle_batch", true)
 		cores = _make_instances(VoxelDebris._cut_particle_cube, VoxelDebris._cut_particle_cube_material)
 		halos = _make_instances(VoxelDebris._cut_particle_halo, VoxelDebris._cut_particle_halo_material)
+		_core_buffer = _empty_instance_buffer.duplicate()
+		_halo_buffer = _empty_instance_buffer.duplicate()
 		slots.resize(VoxelDebris.CUT_PARTICLE_CAPACITY)
 		for index in range(slots.size()):
 			slots[index] = {}
-			_hide_slot(index)
 		set_process(false)
 
 	func _make_instances(mesh: Mesh, material: Material) -> MultiMesh:
@@ -290,6 +394,13 @@ class CutVoxelBurst extends Node3D:
 		instances.use_colors = true
 		instances.mesh = mesh
 		instances.instance_count = VoxelDebris.CUT_PARTICLE_CAPACITY
+		if _empty_instance_buffer.is_empty():
+			# Transform3D uses twelve floats and instance color uses another four.
+			_empty_instance_buffer.resize(VoxelDebris.CUT_PARTICLE_CAPACITY * 16)
+			for offset in range(12, _empty_instance_buffer.size(), 16):
+				for channel in range(4):
+					_empty_instance_buffer[offset + channel] = 1.0
+		instances.buffer = _empty_instance_buffer
 		var visual := MultiMeshInstance3D.new()
 		visual.multimesh = instances
 		visual.material_override = material
@@ -331,14 +442,15 @@ class CutVoxelBurst extends Node3D:
 		# Sampling every depth layer made the first hot frame disappear inside
 		# the upper/lower fragments, especially while hit-stop froze motion.
 		var front_cells: Dictionary = {}
-		var front_depths: Dictionary = {}
 		for point in points:
 			var view_point := _draw_camera_inverse * point
 			var column := Vector2i(roundi(view_point.x / source_cell), roundi(view_point.y / source_cell))
-			if not front_cells.has(column) or view_point.z > float(front_depths[column]):
-				front_cells[column] = point
-				front_depths[column] = view_point.z
-		var surface_points: Array = front_cells.values()
+			var previous: Vector4 = front_cells.get(column, Vector4(0.0,0.0,0.0,-INF))
+			if view_point.z > previous.w:
+				front_cells[column] = Vector4(point.x,point.y,point.z,view_point.z)
+		var surface_points := PackedVector3Array()
+		for sample: Vector4 in front_cells.values():
+			surface_points.append(Vector3(sample.x,sample.y,sample.z))
 		last_origins.clear()
 		last_sources.clear()
 		last_velocities.clear()
@@ -503,7 +615,9 @@ class CutVoxelBurst extends Node3D:
 				dimensions = proportions*size
 				block_length = maxf(dimensions.x,maxf(dimensions.y,dimensions.z))
 				tail_phase = fposmod(tail_phase,0.018)
-			slots[index] = {"position": world_inverse * spawn, "velocity": velocity, "age": 0.0, "life": lifetime, "size": size, "length": block_length, "shutter": 0.0, "head_pixels": head_pixels, "tail_pixels": head_pixels * 0.45, "long_ray": false, "tier": tier, "drag": drag, "dimensions": dimensions, "orientation": orientation, "angular_velocity": angular_velocity, "cuboid": cuboid, "source_cell": source_cell, "tail_point": tail_point, "tail_phase": tail_phase, "held_cut":held_cut,"layer":layer,"heat_gain":heat_gain}
+			# Reusing a slot can replace a tail that was visible last frame.
+			var previous_tail := bool(slots[index].get("tail_visible",false))
+			slots[index] = {"position": world_inverse * spawn, "velocity": velocity, "age": 0.0, "life": lifetime, "size": size, "length": block_length, "shutter": 0.0, "head_pixels": head_pixels, "tail_pixels": head_pixels * 0.45, "long_ray": false, "tier": tier, "drag": drag, "dimensions": dimensions, "orientation": orientation, "angular_velocity": angular_velocity, "cuboid": cuboid, "source_cell": source_cell, "tail_point": tail_point, "tail_phase": tail_phase, "tail_visible":previous_tail,"held_cut":held_cut,"layer":layer,"heat_gain":heat_gain}
 			last_sources.append(source)
 			last_origins.append(spawn)
 			last_velocities.append(velocity)
@@ -532,6 +646,7 @@ class CutVoxelBurst extends Node3D:
 			else:
 				emitted_body += 1
 			_draw_slot(index)
+		_upload_instance_buffers()
 		set_process(active_count > 0)
 
 	func _process(delta: float) -> void:
@@ -557,9 +672,10 @@ class CutVoxelBurst extends Node3D:
 				slots[index] = {}
 				active_count -= 1
 				global_active_count -= 1
-				_hide_slot(index)
+				_hide_slot(index, slot.tail_visible)
 			else:
 				_draw_slot(index)
+		_upload_instance_buffers()
 		if active_count == 0:
 			set_process(false)
 
@@ -596,13 +712,15 @@ class CutVoxelBurst extends Node3D:
 		var block_pose := Transform3D(block_basis, slot.position)
 		slot.render_dimensions = dimensions
 		slot.render_transform = block_pose
-		cores.set_instance_transform(index, block_pose)
-		cores.set_instance_color(index, color)
+		var offset := index * 16
+		_write_instance_transform(_core_buffer, offset, block_pose)
+		_write_instance_color(_core_buffer, offset, color)
 		# Only a minority have an auxiliary detached cube. Its short gap and
 		# simulation-time cadence produce broken hot flecks, not a laser trail.
 		var held_cut := bool(slot.get("held_cut",false))
 		var tail_period := 0.018 if held_cut else 0.024
 		var tail_duty := 0.010 if held_cut else 0.014
+		var previous_tail: bool = slot.tail_visible
 		slot.tail_visible = bool(slot.tail_point) and age_fraction < 0.66 and fposmod(float(slot.age) + float(slot.tail_phase), tail_period) < tail_duty
 		if slot.tail_visible:
 			var tail_orientation := orientation * _tail_orientation
@@ -610,16 +728,44 @@ class CutVoxelBurst extends Node3D:
 			var tail_basis := Basis(tail_orientation.x * tail_dimensions.x, tail_orientation.y * tail_dimensions.y, tail_orientation.z * tail_dimensions.z)
 			var gap := minf(0.14, 0.05 + float(slot.size) * 0.85)
 			var tail_position: Vector3 = slot.position - Vector3(slot.velocity).normalized() * gap
-			halos.set_instance_transform(index, Transform3D(tail_basis, tail_position))
+			_write_instance_transform(_halo_buffer, offset, Transform3D(tail_basis, tail_position))
 			var tail_color := VoxelDebris.spark_heat_color(minf(1.0, age_fraction + 0.25)) * (0.40 + fade * 0.35)
 			tail_color.a = 1.0
-			halos.set_instance_color(index, tail_color)
-		else:
-			halos.set_instance_transform(index, _hidden_pose)
+			_write_instance_color(_halo_buffer, offset, tail_color)
+		elif previous_tail:
+			_write_instance_transform(_halo_buffer, offset, _hidden_pose)
 
-	func _hide_slot(index: int) -> void:
-		cores.set_instance_transform(index, _hidden_pose)
-		halos.set_instance_transform(index, _hidden_pose)
+	func _hide_slot(index: int, had_tail: bool) -> void:
+		var offset := index * 16
+		_write_instance_transform(_core_buffer, offset, _hidden_pose)
+		if had_tail:
+			_write_instance_transform(_halo_buffer, offset, _hidden_pose)
+
+	func _upload_instance_buffers() -> void:
+		cores.buffer = _core_buffer
+		halos.buffer = _halo_buffer
+
+	static func _write_instance_transform(buffer: PackedFloat32Array, offset: int, pose: Transform3D) -> void:
+		var basis := pose.basis
+		var origin := pose.origin
+		buffer[offset] = basis.x.x
+		buffer[offset+1] = basis.y.x
+		buffer[offset+2] = basis.z.x
+		buffer[offset+3] = origin.x
+		buffer[offset+4] = basis.x.y
+		buffer[offset+5] = basis.y.y
+		buffer[offset+6] = basis.z.y
+		buffer[offset+7] = origin.y
+		buffer[offset+8] = basis.x.z
+		buffer[offset+9] = basis.y.z
+		buffer[offset+10] = basis.z.z
+		buffer[offset+11] = origin.z
+
+	static func _write_instance_color(buffer: PackedFloat32Array, offset: int, color: Color) -> void:
+		buffer[offset+12] = color.r
+		buffer[offset+13] = color.g
+		buffer[offset+14] = color.b
+		buffer[offset+15] = color.a
 
 	func get_debug_state() -> Dictionary:
 		var heat_samples: Array[Dictionary] = []
@@ -794,26 +940,35 @@ func _rebuild() -> void:
 	if cells.is_empty():
 		_visual.visible = false
 		return
-	_bulk_vertices = PackedVector3Array()
-	_bulk_normals = PackedVector3Array()
-	_bulk_colors = PackedColorArray()
-	_face_normals = []
-	_face_colors = []
-	var bulk := cells.size() >= 128
-	var surface: SurfaceTool
-	if bulk:
-		for side in range(6):
-			var normal := Vector3(DIRECTIONS[side])
-			_face_normals.append(PackedVector3Array([normal,normal,normal,normal,normal,normal]))
-			var shades: Array[PackedColorArray] = []
-			for color: Color in palette:
-				var shade := 0.84+maxf(normal.y,0.0)*0.16
-				var tint := Color(color.r*shade,color.g*shade,color.b*shade,1.0)
-				shades.append(PackedColorArray([tint,tint,tint,tint,tint,tint]))
-			_face_colors.append(shades)
-	else:
-		surface = SurfaceTool.new()
-		surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+	_apply_fragment_mesh(build_fragment_mesh(cells, cell_size, palette, _origin))
+
+
+func _apply_fragment_mesh(data: Dictionary) -> void:
+	_ensure_visual()
+	_bounds = data.bounds
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,data.arrays)
+	_visual.mesh = mesh
+	_visual.visible = true
+
+
+class InitialMeshJob extends RefCounted:
+	var cells: Dictionary
+	var cell_size: float
+	var palette: Array[Color]
+	var origin: Vector3
+	var result: Dictionary
+
+	func run() -> void:
+		result = VoxelDebris.build_fragment_mesh(cells, cell_size, palette, origin)
+
+
+static func build_fragment_mesh(cells: Dictionary, cell_size: float, palette: Array[Color], origin: Vector3) -> Dictionary:
+	var vertices := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var colors := PackedColorArray()
+	var normal_run := PackedVector3Array()
+	var color_run := PackedColorArray()
 	var coordinates := cells.keys()
 	var materials := cells.values()
 	var grid_low: Vector3i = coordinates[0]
@@ -836,26 +991,34 @@ func _rebuild() -> void:
 			occupied[index] = 1
 			indices.append(index)
 	var strides := [1,-1,span.x,-span.x,plane,-plane]
-	var low := _cell_point(grid_low) - Vector3.ONE * cell_size * 0.5
-	var high := _cell_point(grid_high) + Vector3.ONE * cell_size * 0.5
+	var low := (origin + Vector3(grid_low) * cell_size) - Vector3.ONE * cell_size * 0.5
+	var high := (origin + Vector3(grid_high) * cell_size) + Vector3.ONE * cell_size * 0.5
 	# Keep every real cell for cuts and connectivity. Only coplanar exposed
 	# faces of the same palette entry share a rectangle in the visual mesh.
+	var half := cell_size * 0.5
 	for side in range(6):
+		var side_start := vertices.size()
 		var axis: int = side / 2
 		var u := 1 if axis == 0 else 0
 		var v := 2 if axis < 2 else 1
 		var row := grid_high[u] - grid_low[u] + 1
 		var rows := grid_high[v] - grid_low[v] + 1
 		var layers: Dictionary = {}
+		var stride: int = strides[side]
+		var normal := Vector3(DIRECTIONS[side])
+		var tangent := Vector3.UP if axis == 0 else Vector3.RIGHT
+		var bitangent := normal.cross(tangent)
+		var shade := 0.84 + maxf(normal.y,0.0) * 0.16
 		for item in range(coordinates.size()):
 			var coordinate: Vector3i = coordinates[item]
-			if (occupied[indices[item]+int(strides[side])] != 0 if dense else cells.has(coordinate+DIRECTIONS[side])):
+			if (occupied[indices[item]+stride] != 0 if dense else cells.has(coordinate+DIRECTIONS[side])):
 				continue
 			var layer := Vector2i(coordinate[axis], int(materials[item]))
 			if not layers.has(layer):
 				layers[layer] = {}
 			layers[layer][coordinate[u] - grid_low[u] + (coordinate[v] - grid_low[v]) * row] = true
 		for layer: Vector2i in layers:
+			var layer_start := vertices.size()
 			var mask: Dictionary = layers[layer]
 			for key: int in mask.keys():
 				if not mask.has(key):
@@ -882,66 +1045,33 @@ func _rebuild() -> void:
 				coordinate[axis] = layer.x
 				coordinate[u] = x + grid_low[u]
 				coordinate[v] = y + grid_low[v]
-				var center := _cell_point(coordinate)
+				var center := origin + Vector3(coordinate) * cell_size
 				center[u] += float(width - 1) * cell_size * 0.5
 				center[v] += float(height - 1) * cell_size * 0.5
-				if bulk: _append_bulk_face(center, side, layer.y, width, height)
-				else: _add_face(surface,center,side,palette[layer.y],width,height)
-	_bounds = AABB(low, high - low)
-	if bulk:
-		var arrays: Array = []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = _bulk_vertices
-		arrays[Mesh.ARRAY_NORMAL] = _bulk_normals
-		arrays[Mesh.ARRAY_COLOR] = _bulk_colors
-		var mesh := ArrayMesh.new()
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
-		_visual.mesh = mesh
-	else: _visual.mesh = surface.commit()
-	_bulk_vertices = PackedVector3Array()
-	_bulk_normals = PackedVector3Array()
-	_bulk_colors = PackedColorArray()
-	_face_normals.clear()
-	_face_colors.clear()
-	_visual.visible = true
-
-
-
-func _append_bulk_face(center: Vector3, side: int, material: int, width: int = 1, height: int = 1) -> void:
-	var normal := Vector3(DIRECTIONS[side])
-	var tangent: Vector3 = Vector3.UP if side < 2 else Vector3.RIGHT
-	var bitangent: Vector3 = normal.cross(tangent)
-	var half := cell_size * 0.5
-	var face_center := center + normal * half
-	var along := tangent * half * width
-	var across := bitangent * half * height
-	var a := face_center + along + across
-	var b := face_center + along - across
-	var c := face_center - along - across
-	var d := face_center - along + across
-	_bulk_vertices.append_array(PackedVector3Array([a,b,c,a,c,d]))
-	_bulk_normals.append_array(_face_normals[side])
-	_bulk_colors.append_array(_face_colors[side][material])
-
-
-func _add_face(surface: SurfaceTool, center: Vector3, side: int, color: Color, width: int = 1, height: int = 1) -> void:
-	var normal := Vector3(DIRECTIONS[side])
-	var tangent: Vector3 = Vector3.UP if side < 2 else Vector3.RIGHT
-	var bitangent: Vector3 = normal.cross(tangent)
-	var half := cell_size * 0.5
-	var face_center := center + normal * half
-	var along := tangent * half * width
-	var across := bitangent * half * height
-	var a := face_center + along + across
-	var b := face_center + along - across
-	var c := face_center - along - across
-	var d := face_center - along + across
-	var shade := 0.84 + maxf(normal.y, 0.0) * 0.16
-	surface.set_normal(normal)
-	surface.set_color(Color(color.r * shade, color.g * shade, color.b * shade, 1.0))
-	for vertex in [a, b, c, a, c, d]:
-		surface.add_vertex(vertex)
-
+				var face_center := center + normal * half
+				var along := tangent * half * width
+				var across := bitangent * half * height
+				var a := face_center + along + across
+				var c := face_center - along - across
+				vertices.append(a)
+				vertices.append(face_center + along - across)
+				vertices.append(c)
+				vertices.append(a)
+				vertices.append(c)
+				vertices.append(face_center - along + across)
+			var color: Color = palette[layer.y]
+			color_run.resize(vertices.size()-layer_start)
+			color_run.fill(Color(color.r*shade,color.g*shade,color.b*shade,1.0))
+			colors.append_array(color_run)
+		normal_run.resize(vertices.size()-side_start)
+		normal_run.fill(normal)
+		normals.append_array(normal_run)
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_COLOR] = colors
+	return {"bounds": AABB(low, high-low), "arrays": arrays}
 
 func _cell_point(coordinate: Vector3i) -> Vector3:
 	return _origin + Vector3(coordinate) * cell_size

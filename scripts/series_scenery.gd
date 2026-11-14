@@ -200,16 +200,19 @@ func update(sim_dt: float, run_distance: float) -> void:
 	_corridor.position.z = _boundary
 	_update_clip_planes()
 	_update_district_edges()
-	_transition_blend = smoothstep(APPROACH_METERS-63.0,APPROACH_METERS+48.0,meters)
-	_set_atmosphere(_transition_blend)
-	for theme: int in _landmarks:
+	var blend := smoothstep(APPROACH_METERS-63.0,APPROACH_METERS+48.0,meters)
+	if blend != _transition_blend:
+		_transition_blend = blend
+		_set_atmosphere(blend)
+	if _landmarks.has(_current):
 		# The offshore rigs are already beyond the edge of the causeway.
 		# Carry them past the flank before the dry district fills the view.
-		var shoreline_parallax := 1.56 if theme==4 else 1.0
-		_landmarks[theme].position.z = meters*shoreline_parallax*smoothstep(0.0,38.0,meters)
-		if theme == 3 and _target == 4:
-			_landmarks[theme].position.z += 92.0*smoothstep(14.0,110.0,meters)
-		_incoming_landmarks[theme].position.z = -134.0*(1.0-smoothstep(0.0,TRANSITION_DISTANCE-18.0,meters))
+		var shoreline_parallax := 1.56 if _current==4 else 1.0
+		_landmarks[_current].position.z = meters*shoreline_parallax*smoothstep(0.0,38.0,meters)
+		if _current == 3 and _target == 4:
+			_landmarks[_current].position.z += 92.0*smoothstep(14.0,110.0,meters)
+	if _incoming_landmarks.has(_target):
+		_incoming_landmarks[_target].position.z = -134.0*(1.0-smoothstep(0.0,TRANSITION_DISTANCE-18.0,meters))
 	if meters >= TRANSITION_DISTANCE: force_series(_target)
 
 func is_transitioning() -> bool: return _stage != 0

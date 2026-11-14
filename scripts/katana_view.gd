@@ -1279,6 +1279,20 @@ func get_grip_screen_position() -> Vector2:
 	return _camera.unproject_position(_drawn.to_global(GRIP_POINT))
 
 
+func sheath_signal_snapshot() -> Dictionary:
+	var lamp := _sheath_alert_halo
+	if not _scabbard.is_visible_in_tree():
+		lamp = null
+		for alternate in _alternate_alert_halos:
+			if alternate.get_parent().is_visible_in_tree():
+				lamp = alternate
+				break
+	var point := Vector2.INF
+	if is_instance_valid(lamp) and not _camera.is_position_behind(lamp.global_position):
+		point = _camera.unproject_position(lamp.global_position)
+	return {"position":point,"level":_sheath_alert_level}
+
+
 func get_blade_screen_direction() -> Vector2:
 	var tip := _camera.unproject_position(_drawn.to_global(_blade_tip()))
 	return (tip - get_grip_screen_position()).normalized()

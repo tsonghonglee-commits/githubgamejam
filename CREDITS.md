@@ -1,6 +1,6 @@
 # 素材来源与署名
 
-当前原型的环境、体素敌人、太刀、界面与音效均由本仓库程序生成，没有引入第三方游戏素材。
+当前原型的环境、体素敌人、太刀、界面与音效均由本项目制作，没有引入第三方游戏素材。
 Godot 引擎不属于本仓库原创内容，其许可和署名见 [Godot License](https://godotengine.org/license/)。
 
 添加素材时填写下表，并将要求保留的许可证放入素材对应目录。
@@ -8,6 +8,7 @@ Godot 引擎不属于本仓库原创内容，其许可和署名见 [Godot Licens
 | 文件 / 目录 | 作者 | 来源链接 | 许可 | 是否修改 / 署名要求 |
 | --- | --- | --- | --- | --- |
 | `assets/icon.svg` | 本项目 | 本仓库 | MIT | 原创公路与斩痕标识（杀路 UI 初版） |
+| `assets/adaptive_slash_kanji.png` | 本项目 | 本仓库 | MIT | 参考笔刷写法绘制的「斬」字提示 |
 | `scripts/main.gd` | 本项目 | 本仓库 | MIT | 原创程序化工业跑道、炼钢厂平台 / 管线 / 炉光 / 远景框架、距离驱动钢板材质与弹体 |
 | `scripts/voxel_enemy.gd`、`scripts/voxel_debris.gd` | 本项目 | 本仓库 | MIT | 原创可切体素敌人、普通怪轮廓与共享材料、真实装甲逐层切割、可再切残骸与炽热体素火花 |
 | `scripts/katana_view.gd` | 本项目 | 本仓库 | MIT | 原创程序化太刀 / 刀鞘、拉丝钢 / 石墨 / 象牙 / 铜材质与十二式轻击，无手部模型 |
@@ -43,3 +44,5 @@ v0.9.7 的双深置反应堆 Boss、盾护机、截击机、布雷机、实体�
 本轮仅以 [CAVE《虫姫さまふたり》官方第五关敌人与 Boss 资料](https://www.cave.co.jp/gameonline/mushihime2/stage/stage_5/index.html) 研究独立炮塔 / 本体、部件分工和 Boss 分阶段编排。该网页及参考图文的权利属于原权利人，没有下载、打包或将其素材改为 MIT；本项目的工业飞行器外观、真实材料与动作是自行实现。
 
 v0.9.8 的确定性波次计划 `scripts/encounter_director.gd`、Boss 安全清场 / 双护卫编排、盾叶开放窗口与两发后坐均为本项目原创程序逻辑；复用原有体素、爆炸和合成音效，没有引入第三方游戏资产或变更原有许可。
+
+v0.14.14 的 `assets/fonts/SlayUI-Japanese.otf` 与 `assets/fonts/SlayUI-Korean.otf` 由 [Noto Sans CJK 2.004](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004) 的日文与韩文 Regular 版重命名并裁剪字形。© 2014–2021 Adobe，按 [SIL Open Font License 1.1](assets/fonts/OFL-Noto.txt) 分发。

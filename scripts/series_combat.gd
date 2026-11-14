@@ -389,7 +389,7 @@ func _ink_landing_point(enemy: Node3D, fallback: Vector3) -> Vector3:
 		var mesh: Mesh = enemy._part_meshes[part].mesh
 		if mesh == null: continue
 		var pose: Transform3D = enemy.global_transform*enemy._part_pose(part)
-		var bounds: AABB = pose*mesh.get_aabb()
+		var bounds: AABB = pose*enemy._part_body_bounds(part)
 		if bounds.position.y < lowest:
 			lowest = bounds.position.y
 			var foot := bounds.get_center()
@@ -530,7 +530,7 @@ func _keep_entry_clear(enemy: Node3D) -> void:
 	for part in range(enemy._part_meshes.size()):
 		var mesh: Mesh = enemy._part_meshes[part].mesh
 		if mesh == null: continue
-		var local_bounds := mesh.get_aabb()
+		var local_bounds: AABB = enemy._part_body_bounds(part)
 		var bounds: AABB
 		if part == 9 and enemy.enemy_kind == "cyber_helicopter":
 			bounds = _helicopter_rotor_sweep(rig,local_bounds)
@@ -1605,7 +1605,7 @@ func _release_next_death_part(enemy: Node3D) -> void:
 	var point: Vector3 = enemy.get_aim_point()
 	if part < enemy._part_meshes.size():
 		var visual: MeshInstance3D = enemy._part_meshes[part]
-		if visual.mesh != null: point = visual.to_global(visual.mesh.get_aabb().get_center())
+		if visual.mesh != null: point = visual.to_global(enemy._part_body_bounds(part).get_center())
 	var released := bool(enemy.release_series_death_part(part))
 	if released:
 		_burst(enemy,point,0.28+float(cursor%3)*0.06,2 if cursor%3 == 0 else 1)

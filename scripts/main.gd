@@ -63,6 +63,10 @@ const SHEATH_BREATH_SECONDS := 1.35
 const GUARD_COUNTDOWN_HORIZON := 2.5
 const CUT_POPUP_LIFE := 0.55
 const CUT_POPUP_SLOTS := 6
+const SLASH_STAMP_MIN_CELLS := 230
+const CUT_SUBMISSION_BUDGET_USEC := 3500
+const CUT_UPLOAD_AFTER_RESOLUTION_USEC := 1400
+const CUT_SELECTION_SHARDS := 6
 const PROJECTILE_SPEED_SCALE: float = 2.0 / 3.0
 const PROJECTILE_TARGET := Vector3(0, 1.65, -0.9)
 const PROJECTILE_EVENT_TIE_EPSILON: float = 0.000001
@@ -82,6 +86,13 @@ const ROAD_RECYCLE_Z: float = 32.0
 const ROAD_LOOP_LENGTH: float = ROAD_TILE_COUNT * ROAD_TILE_LENGTH
 const LONG_PRESS: float = 0.13
 const SLOW_SCALE: float = 0.22
+const SLASH_SLOWEST_SCALE := 0.09
+const SLASH_FRAME_TARGET := 1.0 / 60.0
+const SLASH_FRAME_PRESSURE := 1.0 / 45.0
+const SLASH_PRESSURE_HOLD := 0.072
+const SLASH_CUT_PRESSURE := 0.024
+const SLASH_BUSY_SCALE := 0.13
+const SLASH_SCALE_RECOVERY := 0.9
 const LANES: Array[float] = [-3.0, -1.0, 1.0, 3.0]
 const SKY_LANES: Array[float] = [-3.2, 0.0, 3.2]
 const SKY_ROOT_Y := 3.0
@@ -95,6 +106,52 @@ const UI_PREFERENCES_FILE := "user://ui_preferences.cfg"
 @export var route_duration: float = ROUTE_DURATION
 
 var state: String = "menu"
+var _cut_queue: Array[Dictionary] = []
+var _active_cut: Dictionary = {}
+var _cut_worker_task := -1
+var _cut_mesh_owners: Array[Node3D] = []
+var _deferred_cut_world_step: Dictionary = {}
+var _last_process_usec := 0
+var _slash_world_scale := SLOW_SCALE
+var _slash_session := 0
+var _slash_stamp_session := 0
+var _slash_pressure_left := 0.0
+var _slash_cut_busy_time := 0.0
+
+
+class CutTarget extends RefCounted:
+	var selection: EnemyScript.BodyCutWork
+	var topology: EnemyScript.CutTopology
+	var revision: int
+	var _ready := false
+	var _ready_lock := Mutex.new()
+
+	func calculate(shard: int) -> void:
+		if not selection.calculate_shard(shard):
+			return
+		if topology != null:
+			topology.calculate(selection.voxels, selection.cut_indices)
+		_ready_lock.lock()
+		_ready = true
+		_ready_lock.unlock()
+
+	func is_ready() -> bool:
+		_ready_lock.lock()
+		var ready := _ready
+		_ready_lock.unlock()
+		return ready
+
+
+class CutBatch extends RefCounted:
+	var jobs: Array[CutTarget] = []
+	var shards := PackedInt32Array()
+
+	func add(job: CutTarget, shard: int) -> void:
+		jobs.append(job)
+		shards.append(shard)
+
+	func calculate(index: int) -> void:
+		jobs[index].calculate(shards[index])
 var speed: float = BASE_SPEED
 var gear: int = 1
 var health: int = 5
@@ -151,6 +208,7 @@ var boss_spawned: bool = false
 var boss_enemy: Node3D
 var boss_carrier: Node3D
 var deployment_clearance: Array[Dictionary] = []
+var _deployment_clearance_members: Array[Dictionary] = []
 var deployment_clearance_age := 0.0
 var landing_impact_age := 10.0
 var landing_impact_strength := 0.0
@@ -204,6 +262,7 @@ var route_section := 0
 var effective_runner_speed: float = 0.0
 var road_flow_material: ShaderMaterial
 var speed_flow_batches: Array[Dictionary] = []
+var _speed_flow_distance := INF
 var forge_panel_shader: Shader
 var forge_instanced_material: ShaderMaterial
 var forge_unit_box: BoxMesh
@@ -223,7 +282,7 @@ var shop_message := ""
 var _run_currency := 0
 var _reward_currency := true
 var menu_prepared := true
-var ui_settings := {"volume":1.0,"fullscreen":true,"vsync":true,"msaa":true,"cut_popups":true,"language":Locale.DEFAULT}
+var ui_settings := {"volume":1.0,"fullscreen":true,"vsync":true,"msaa":true,"cut_popups":true,"adaptive_slowdown":true,"language":Locale.DEFAULT}
 var ui_settings_path := UI_PREFERENCES_FILE
 var ui_quit_requested := false
 var ui_quit_count := 0
@@ -291,6 +350,7 @@ func _prepare_title() -> void:
 
 
 func _exit_tree() -> void:
+	_discard_cut_pipeline()
 	if _ui_settings_dirty:
 		_save_ui_settings()
 	_flush_weapon_currency()
@@ -490,6 +550,7 @@ func mobile_look_drag(movement: Vector2) -> void:
 
 
 func start_game() -> void:
+	_discard_cut_pipeline()
 	if campaign != null and not training and not _tutorial_active() and not campaign.ensure_ready_for_start():
 		state = "menu"
 		_reset_input()
@@ -758,6 +819,7 @@ func _reset_input() -> void:
 	slash_lock = false
 	shift_down = false
 	slashing = false
+	_reset_slash_slowdown()
 	slash_view_locked = false
 	guard_active = false
 	_right_guard_down = false
@@ -808,6 +870,7 @@ func _return_to_menu() -> void:
 	_clear_retiring_enemies()
 	if slashing:
 		_consume_strokes()
+	_discard_cut_pipeline()
 	_reset_input()
 	weapon_combat.configure(self,weapon_shop.current_weapon())
 	for enemy in enemies:
@@ -922,9 +985,10 @@ func _on_ui_action(action: StringName, value: Variant) -> void:
 			if state == "playing" or not value is bool: return
 			ui_settings[String(action)] = bool(value)
 			_ui_setting_changed()
-		&"cut_popups":
+		&"cut_popups", &"adaptive_slowdown":
 			if state == "playing" or not value is bool: return
-			ui_settings.cut_popups = value
+			ui_settings[String(action)] = value
+			if action == &"adaptive_slowdown": _reset_slash_slowdown()
 			_ui_settings_dirty = true
 			_ui_settings_save_delay = 0.35
 		&"language":
@@ -942,6 +1006,7 @@ func _quit_from_ui() -> void:
 
 
 func _load_ui_settings() -> void:
+	ui_settings.adaptive_slowdown = true
 	if _ui_preferences_enabled and ui_settings_path.begins_with("user://"):
 		var config := ConfigFile.new()
 		if config.load(ui_settings_path) == OK:
@@ -950,6 +1015,8 @@ func _load_ui_settings() -> void:
 			for key in ["fullscreen","vsync","msaa","cut_popups"]:
 				var saved: Variant = config.get_value("ui",key,true)
 				if saved is bool: ui_settings[key] = saved
+			var adaptive: Variant = config.get_value("ui","adaptive_slowdown",true)
+			if adaptive is bool: ui_settings.adaptive_slowdown = adaptive
 			var language: Variant = config.get_value("ui","language",Locale.DEFAULT)
 			if language is String and language in Locale.LANGUAGES: ui_settings.language = language
 	Locale.set_language(str(ui_settings.language))
@@ -989,6 +1056,10 @@ func _save_ui_settings() -> void:
 
 
 func _process(delta: float) -> void:
+	var now := Time.get_ticks_usec()
+	var frame_time := float(now - _last_process_usec) / 1000000.0 if _last_process_usec != 0 else delta
+	_last_process_usec = now
+	_update_slash_slowdown(frame_time, not _active_cut.is_empty() or not _cut_queue.is_empty() or not _cut_mesh_owners.is_empty())
 	if is_instance_valid(title_attract):
 		title_attract.set_active(state == "menu")
 	if _ui_settings_dirty:
@@ -1007,7 +1078,31 @@ func _process(delta: float) -> void:
 	message_timer = maxf(0.0, message_timer - delta)
 	var guard_prediction: Dictionary = {}
 	if state == "playing":
+		if not _service_cut_pipeline():
+			# Settlement owns the hit pose until all earlier cuts have applied.
+			# The hilt can still follow the cursor while the world is waiting.
+			if slashing:
+				var view_size := get_viewport().get_visible_rect().size
+				sword.set_pose("held",0.0,slash_cursor / view_size - Vector2(0.5,0.5))
+			_update_hud(_guard_forecast())
+			return
+		if not _deferred_cut_world_step.is_empty():
+			var step := _deferred_cut_world_step
+			_deferred_cut_world_step = {}
+			var finished := true
+			if bool(step.get("advance_scene",false)):
+				finished = _advance_playing_scene(step.delta,step.sim_dt,step.scale,step.stopped)
+			else:
+				_finish_playing_step(step.delta,step.sim_dt,step.scale,step.stopped)
+			guard_prediction = _guard_forecast()
+			if finished:
+				_update_sheath_alert(step.delta,step.sim_dt,float(guard_prediction.get("nearest",-1.0)))
+			_update_hud(guard_prediction)
+			return
 		weapon_combat.update(delta)
+		if not _active_cut.is_empty():
+			_update_hud(_guard_forecast())
+			return
 		if left_down:
 			left_time += delta
 			if left_time >= LONG_PRESS and not slashing and not slash_lock:
@@ -1018,7 +1113,7 @@ func _process(delta: float) -> void:
 		if training and weapon_trial_id.is_empty():
 			speed = 48.0
 			gear = 4
-		var world_scale: float = 0.0 if stopped else (SLOW_SCALE if slashing else 1.0)
+		var world_scale: float = 0.0 if stopped else _world_time_scale(delta)
 		var sim_dt: float = delta * world_scale
 		landing_impact_age += sim_dt
 		effective_runner_speed = 0.0 if training else speed * world_scale
@@ -1033,53 +1128,17 @@ func _process(delta: float) -> void:
 		_update_guard(delta, sim_dt)
 		_update_camera(delta)
 		weapon_combat.resolve_heavy_contact(delta)
-		_update_impact_effects(sim_dt, 0.0 if stopped else delta)
-		_update_blasts(sim_dt)
-		if series_effects != null: series_effects.update(sim_dt)
-		_update_retiring_enemies(sim_dt,world_scale)
-		if not training:
-			_update_road(sim_dt)
-			if series_scenery != null: series_scenery.update(sim_dt,run_distance)
-		if slashing:
-			_consume_strokes()
-		_update_heavy_waves(sim_dt)
-		if not weapon_trial_id.is_empty():
-			_update_projectiles(sim_dt)
-			_update_weapon_trial(sim_dt)
-		elif _tutorial_active():
-			_update_projectiles(sim_dt)
-			tutorial.update(delta,sim_dt)
-		elif not training:
-			_update_spawning(sim_dt)
-			_update_enemies(sim_dt, world_scale)
-			_update_projectiles(sim_dt)
-		else:
-			for enemy in enemies:
-				if is_instance_valid(enemy):
-					enemy.set_meta("simulation_scale", world_scale)
-					enemy.set_meta("flythrough_enabled", false)
-					enemy.set_meta("root_motion_velocity", Vector3.ZERO)
-		if victory_timer >= 0.0 and state == "playing":
-			var staged_death: bool = is_instance_valid(boss_enemy) and boss_enemy.has_meta("boss_death_age")
-			if staged_death:
-				victory_timer = maxf(0.0,BOSS_DEATH_HOLD+BOSS_DEATH_TAIL-float(boss_enemy.get_meta("boss_death_age")))
-			else:
-				victory_timer -= delta
-			if victory_timer <= 0.0 and (not staged_death or bool(boss_enemy.get_meta("boss_death_exploded",false))):
-				if campaign != null and campaign.active:
-					campaign.legacy_boss_finished()
-				else:
-					_finish(true)
-		if guard_active:
-			sword.set_pose("parry", minf(1.0,guard_age / 0.30))
-		elif slashing:
-			sword.set_pose("held", 0.0, slash_cursor / get_viewport().get_visible_rect().size - Vector2(0.5, 0.5))
-		elif guard_cooldown <= 0.0 and sword_time <= 0.0 and (not left_down or slash_lock):
-			sword.set_pose("sheathed")
-		sword.set_voxel_fx_simulation(stopped or hit_stop > 0.0,world_scale)
+		if not _active_cut.is_empty():
+			_deferred_cut_world_step = {"delta":delta,"sim_dt":sim_dt,"scale":world_scale,"stopped":stopped,"advance_scene":true}
+			_update_hud(_guard_forecast())
+			return
+		if not _advance_playing_scene(delta,sim_dt,world_scale,stopped):
+			_update_hud(_guard_forecast())
+			return
 		guard_prediction = _guard_forecast()
 		_update_sheath_alert(delta,sim_dt,float(guard_prediction.get("nearest",-1.0)))
 	else:
+		_service_cut_meshes(Time.get_ticks_usec()+CUT_SUBMISSION_BUDGET_USEC)
 		_clear_sheath_alert()
 		sword.set_voxel_fx_simulation(true,0.0)
 		effective_runner_speed = 0.0
@@ -1092,12 +1151,104 @@ func _process(delta: float) -> void:
 	_update_hud(guard_prediction)
 
 
+func _update_slash_slowdown(frame_time: float, cut_busy: bool) -> void:
+	if state != "playing" or not slashing or not ui_settings.adaptive_slowdown:
+		_reset_slash_slowdown()
+		return
+	var sample := clampf(frame_time,0.0,0.10)
+	if cut_busy:
+		_slash_cut_busy_time += sample
+	else:
+		_slash_cut_busy_time = 0.0
+	if sample > SLASH_FRAME_PRESSURE or _slash_cut_busy_time >= SLASH_CUT_PRESSURE:
+		_slash_pressure_left = SLASH_PRESSURE_HOLD
+		var pressure_scale := SLOW_SCALE * SLASH_FRAME_TARGET / maxf(SLASH_FRAME_PRESSURE,sample)
+		if _slash_cut_busy_time >= SLASH_CUT_PRESSURE:
+			pressure_scale = minf(pressure_scale,SLASH_BUSY_SCALE)
+		_slash_world_scale = minf(_slash_world_scale,maxf(SLASH_SLOWEST_SCALE,pressure_scale))
+	else:
+		_slash_pressure_left = maxf(0.0,_slash_pressure_left-sample)
+		if _slash_pressure_left == 0.0:
+			_slash_world_scale = move_toward(_slash_world_scale,SLOW_SCALE,sample*SLASH_SCALE_RECOVERY)
+
+
+func _reset_slash_slowdown() -> void:
+	_slash_world_scale = SLOW_SCALE
+	_slash_pressure_left = 0.0
+	_slash_cut_busy_time = 0.0
+
+
+func _world_time_scale(delta: float) -> float:
+	if not slashing:
+		return 1.0
+	# Limit the world step after a delayed callback. Independent fragments
+	# consume this same multiplier so they advance with the road and enemies.
+	if _slash_world_scale < SLOW_SCALE and delta > SLASH_FRAME_PRESSURE:
+		return _slash_world_scale * (SLASH_FRAME_PRESSURE / delta)
+	return _slash_world_scale
+
+
+func _advance_playing_scene(delta: float, sim_dt: float, world_scale: float, stopped: bool) -> bool:
+	_update_impact_effects(sim_dt, 0.0 if stopped else delta)
+	_update_blasts(sim_dt)
+	if series_effects != null: series_effects.update(sim_dt)
+	_update_retiring_enemies(sim_dt,world_scale)
+	if not training:
+		_update_road(sim_dt)
+		if series_scenery != null: series_scenery.update(sim_dt,run_distance)
+	if slashing:
+		_consume_strokes()
+		if not _active_cut.is_empty():
+			_deferred_cut_world_step = {"delta":delta,"sim_dt":sim_dt,"scale":world_scale,"stopped":stopped}
+			return false
+	_finish_playing_step(delta,sim_dt,world_scale,stopped)
+	return true
+
+
+func _finish_playing_step(delta: float, sim_dt: float, world_scale: float, stopped: bool) -> void:
+	_update_heavy_waves(sim_dt)
+	if not weapon_trial_id.is_empty():
+		_update_projectiles(sim_dt)
+		_update_weapon_trial(sim_dt)
+	elif _tutorial_active():
+		_update_projectiles(sim_dt)
+		tutorial.update(delta,sim_dt)
+	elif not training:
+		_update_spawning(sim_dt)
+		_update_enemies(sim_dt, world_scale)
+		_update_projectiles(sim_dt)
+	else:
+		for enemy in enemies:
+			if is_instance_valid(enemy):
+				enemy.set_meta("simulation_scale", world_scale)
+				enemy.set_meta("flythrough_enabled", false)
+				enemy.set_meta("root_motion_velocity", Vector3.ZERO)
+	if victory_timer >= 0.0 and state == "playing":
+		var staged_death: bool = is_instance_valid(boss_enemy) and boss_enemy.has_meta("boss_death_age")
+		if staged_death:
+			victory_timer = maxf(0.0,BOSS_DEATH_HOLD+BOSS_DEATH_TAIL-float(boss_enemy.get_meta("boss_death_age")))
+		else:
+			victory_timer -= delta
+		if victory_timer <= 0.0 and (not staged_death or bool(boss_enemy.get_meta("boss_death_exploded",false))):
+			if campaign != null and campaign.active:
+				campaign.legacy_boss_finished()
+			else:
+				_finish(true)
+	if guard_active:
+		sword.set_pose("parry", minf(1.0,guard_age / 0.30))
+	elif slashing:
+		sword.set_pose("held", 0.0, slash_cursor / get_viewport().get_visible_rect().size - Vector2(0.5, 0.5))
+	elif guard_cooldown <= 0.0 and sword_time <= 0.0 and (not left_down or slash_lock):
+		sword.set_pose("sheathed")
+	sword.set_voxel_fx_simulation(stopped or hit_stop > 0.0,world_scale)
+
+
 func _update_speed(real_dt: float) -> void:
 	var previous_gear: int = gear
 	if slashing:
 		speed -= (10.0 - (2.0 if shift_down else 0.0)) * real_dt
 		if speed <= MIN_SPEED:
-			_consume_strokes()
+			_consume_strokes(false)
 			speed = MIN_SPEED
 			slashing = false
 			slash_lock = true
@@ -1147,7 +1298,7 @@ func _update_camera(delta: float) -> void:
 		camera.rotation.z += sin(t*28.0)*0.025*envelope
 
 
-func _consume_strokes() -> void:
+func _consume_strokes(defer_work: bool = true) -> void:
 	if pending_strokes.is_empty():
 		return
 	var points: PackedVector2Array = PackedVector2Array([pending_strokes[0][0]])
@@ -1183,7 +1334,7 @@ func _consume_strokes() -> void:
 	last_blade_frames = frames
 	sword.set_grip_motion(points[-1], blade_direction, distance, view_size)
 	slash_energy = maxf(slash_energy, clampf(distance / 70.0, 0.15, 1.0))
-	_cut_path(cut_points, true)
+	_cut_path(cut_points, true, -1.0, defer_work)
 	last_path = points
 
 
@@ -1200,6 +1351,8 @@ func _cut_projectile(index: int) -> void:
 
 
 func _enter_slash() -> bool:
+	if slashing:
+		return true
 	if speed < MIN_SPEED + 0.8 and not training:
 		slash_lock = true
 		_notice("速度耗尽 · 松开攻击键后再斩", 1.0)
@@ -1208,6 +1361,8 @@ func _enter_slash() -> bool:
 	slash_view_position = camera.position
 	slash_view_fov = camera.fov
 	slash_view_locked = true
+	_reset_slash_slowdown()
+	_slash_session += 1
 	slashing = true
 	var size: Vector2 = get_viewport().get_visible_rect().size
 	if not blade_direction.is_finite() or blade_direction.length_squared() < 0.001:
@@ -1245,7 +1400,11 @@ func _short_slash() -> void:
 	last_light_slash = {"index": quick_slash_style, "id": definition.id, "name": definition.name, "swing": swing, "path": path, "time": real_clock}
 	combat_stats["light_slashes"] = int(combat_stats.get("light_slashes", 0)) + 1
 	_record_combat("light_slash", null, {"style": quick_slash_style, "style_id": definition.id})
-	_cut_path(path, false)
+	var tutorial_press := 0
+	if _tutorial_active():
+		tutorial_press = quick_slash_index
+		tutorial.observe_light_press(tutorial_press)
+	_cut_path(path, false, -1.0, true,Callable(),tutorial_press)
 
 
 func _heavy_slash(direction: Vector2, charge: float) -> void:
@@ -1254,10 +1413,11 @@ func _heavy_slash(direction: Vector2, charge: float) -> void:
 	var power := 0.92+float(gear)*lerpf(0.34,0.92,swing_power)
 	impact_direction = direction
 	slash_energy = lerpf(0.7,1.0,swing_power)
-	var cuts_before := cut_total
 	var path: PackedVector2Array = sword.get_light_slash_cut_path(get_viewport().get_visible_rect().size)
-	_cut_path(path,false,power)
-	var hit := cut_total > cuts_before
+	_cut_path(path,false,power,true,_finish_heavy_slash.bind(path,charge,swing_power,power))
+
+
+func _finish_heavy_slash(hit: bool, path: PackedVector2Array, charge: float, swing_power: float, power: float) -> void:
 	var cost := lerpf(1.0,8.0,swing_power)*(1.0 if hit else 0.55)
 	speed = maxf(MIN_SPEED,speed-cost)
 	gear = gear_for_speed(speed)
@@ -1362,8 +1522,9 @@ func _cut(from: Vector2, to: Vector2, continuous: bool) -> void:
 	_cut_path(PackedVector2Array([from, to]), continuous)
 
 
-func _cut_path(points: PackedVector2Array, continuous: bool, attack_power: float = -1.0) -> void:
+func _cut_path(points: PackedVector2Array, continuous: bool, attack_power: float = -1.0, defer_work: bool = false, completed: Callable = Callable(), tutorial_press: int = 0) -> void:
 	if points.size() < 2:
+		if completed.is_valid(): completed.call(false)
 		return
 	stroke_from = points[0]
 	stroke_to = points[-1]
@@ -1374,31 +1535,206 @@ func _cut_path(points: PackedVector2Array, continuous: bool, attack_power: float
 	cut_serial += 1
 	stroke_alpha = 1.0
 	var power: float = attack_power if attack_power >= 0.0 else 0.75+float(gear)*0.35
+	var cut := {"points":points.duplicate(),"continuous":continuous,"power":power,"direction":impact_direction,"completed":completed}
+	cut.slash_session = _slash_session if continuous and slashing else 0
+	cut.gesture_time = real_clock
+	if _tutorial_active():
+		cut.serial = cut_serial
+		cut.tutorial_light = tutorial_press
+	if not _active_cut.is_empty() or not _cut_queue.is_empty():
+		_cut_queue.append(cut)
+		return
+	if defer_work and _start_cut_batch(cut):
+		return
+	_resolve_cut(cut)
+
+
+func _cut_targets() -> Array[Node3D]:
+	var targets: Array[Node3D] = []
+	for enemy in enemies:
+		if not is_instance_valid(enemy) or bool(enemy.get_meta("campaign_staging",false)):
+			continue
+		if enemy.position.z >= PLAYER_CUT_MIN_Z and enemy.position.z <= PLAYER_CUT_MAX_Z:
+			targets.append(enemy)
+	return targets
+
+
+func _start_cut_batch(cut: Dictionary) -> bool:
+	if OS.has_feature("web") or OS.get_processor_count() < 4:
+		return false
+	var targets := _cut_targets()
+	if targets.is_empty():
+		return false
+	var batch := CutBatch.new()
+	var prepared: Dictionary = {}
+	var has_hollow_mesh := false
+	for actor in targets:
+		var selection: EnemyScript.BodyCutWork = actor.prepare_body_cut(camera, cut.points, cut.power)
+		if selection == null:
+			continue
+		var job := CutTarget.new()
+		job.selection = selection
+		job.topology = actor.prepare_cut_topology()
+		job.revision = actor._material_revision
+		prepared[actor] = job
+		has_hollow_mesh = has_hollow_mesh or actor._hollow_intact_parts != 0
+	# Opening a sealed hollow part can require its first full surface rebuild.
+	# A single such target benefits from the same budgeted presentation path.
+	if prepared.is_empty() or (prepared.size() < 2 and not has_hollow_mesh):
+		return false
+	var ordered: Array = prepared.values()
+	var shard_counts := PackedInt32Array()
+	for job: CutTarget in ordered:
+		shard_counts.append(job.selection.prepare_shards(CUT_SELECTION_SHARDS))
+	# Start one slice of every target early, then fill the other thread slots
+	# with more ray work. Main-thread resolution still follows target order.
+	for shard in range(CUT_SELECTION_SHARDS):
+		for index in range(ordered.size()):
+			if shard < shard_counts[index]: batch.add(ordered[index],shard)
+	var simulation_scales: Dictionary = {}
+	for actor in targets:
+		simulation_scales[actor] = actor.get_meta("simulation_scale",1.0)
+		actor.set_meta("simulation_scale",0.0)
+	_active_cut = cut
+	_active_cut.batch = batch
+	_active_cut.targets = targets
+	_active_cut.prepared = prepared
+	_active_cut.scales = simulation_scales
+	_active_cut.next_target = 0
+	_active_cut.reported_hit = false
+	var threads := mini(8,maxi(4,OS.get_processor_count()-2))
+	_cut_worker_task = WorkerThreadPool.add_group_task(batch.calculate, batch.jobs.size(), threads, true, "Select and resolve cut material")
+	return true
+
+
+func _service_cut_pipeline() -> bool:
+	var deadline := Time.get_ticks_usec() + CUT_SUBMISSION_BUDGET_USEC
+	if not _active_cut.is_empty():
+		if not _service_active_cut(deadline):
+			_service_cut_meshes(maxi(deadline,Time.get_ticks_usec()+CUT_UPLOAD_AFTER_RESOLUTION_USEC))
+			return false
+		if not WorkerThreadPool.is_group_task_completed(_cut_worker_task):
+			_service_cut_meshes(deadline)
+			return false
+		_join_cut_worker()
+		var cut := _active_cut
+		_active_cut = {}
+		_restore_cut_scales(cut)
+		_resolve_cut(cut)
+	_service_cut_meshes(maxi(deadline,Time.get_ticks_usec()+CUT_UPLOAD_AFTER_RESOLUTION_USEC))
+	if not _deferred_cut_world_step.is_empty():
+		return true
+	if not _cut_queue.is_empty():
+		var cut: Dictionary = _cut_queue.pop_front()
+		if _start_cut_batch(cut):
+			return false
+		_resolve_cut(cut)
+	return _cut_queue.is_empty()
+
+
+func _service_active_cut(deadline: int) -> bool:
+	var cut := _active_cut
+	var targets: Array[Node3D] = cut.targets
+	while int(cut.next_target) < targets.size() and Time.get_ticks_usec() < deadline:
+		var actor := targets[int(cut.next_target)]
+		if not is_instance_valid(actor):
+			cut.next_target += 1
+			continue
+		var job: CutTarget = cut.prepared.get(actor)
+		if job != null and not job.is_ready():
+			return false
+		var latest_direction := impact_direction
+		impact_direction = cut.direction
+		var hit := _resolve_cut_target(actor,cut,job)
+		if hit and not cut.reported_hit:
+			_record_cut_feedback(cut.continuous,cut.gesture_time)
+			cut.reported_hit = true
+		impact_direction = latest_direction
+		cut.next_target += 1
+	return int(cut.next_target) == targets.size()
+
+
+func _service_cut_meshes(deadline: int) -> void:
+	var waiting := 0
+	while waiting < _cut_mesh_owners.size() and Time.get_ticks_usec() < deadline:
+		var actor: Node3D = _cut_mesh_owners.pop_front()
+		if is_instance_valid(actor) and actor.has_budgeted_mesh_update():
+			var status: int = actor.service_budgeted_mesh_update(deadline)
+			if status != EnemyScript.MESH_QUEUE_EMPTY:
+				_cut_mesh_owners.append(actor)
+			waiting = waiting + 1 if status == EnemyScript.MESH_WAITING else 0
+
+
+func _join_cut_worker() -> void:
+	if _cut_worker_task < 0:
+		return
+	WorkerThreadPool.wait_for_group_task_completion(_cut_worker_task)
+	_cut_worker_task = -1
+
+
+func _restore_cut_scales(cut: Dictionary) -> void:
+	for actor in cut.scales:
+		if is_instance_valid(actor):
+			actor.set_meta("simulation_scale",cut.scales[actor])
+
+
+func _discard_cut_pipeline(clear_mesh_owners: bool = true) -> void:
+	_join_cut_worker()
+	if not _active_cut.is_empty():
+		_restore_cut_scales(_active_cut)
+	_active_cut.clear()
+	_cut_queue.clear()
+	if clear_mesh_owners:
+		_cut_mesh_owners.clear()
+	_deferred_cut_world_step.clear()
+
+
+func _resolve_cut(cut: Dictionary) -> void:
+	var latest_direction := impact_direction
+	impact_direction = cut.direction
+	var reported_hit: bool = cut.get("reported_hit",false)
+	var hit := reported_hit
+	if not cut.has("targets"):
+		for actor in _cut_targets():
+			hit = _resolve_cut_target(actor,cut,null) or hit
+	if _cut_projectiles_on_path(cut.points): hit = true
+	if hit and not reported_hit: _record_cut_feedback(cut.continuous,cut.gesture_time)
+	impact_direction = latest_direction
+	if cut.completed.is_valid(): cut.completed.call(hit)
+
+
+func _resolve_cut_target(enemy: Node3D, cut: Dictionary, job: CutTarget) -> bool:
+	if not is_instance_valid(enemy) or bool(enemy.get_meta("campaign_staging",false)):
+		return false
+	if enemy.position.z < PLAYER_CUT_MIN_Z or enemy.position.z > PLAYER_CUT_MAX_Z:
+		return false
+	var had_held_fx: bool = enemy.has_meta("held_cut_fx")
+	var previous_held_fx: Variant = enemy.get_meta("held_cut_fx",false)
+	enemy.set_meta("held_cut_fx",cut.continuous)
+	var result: Dictionary
+	if job != null and job.revision == enemy._material_revision and job.selection.matches_pose(enemy, camera):
+		enemy.begin_budgeted_mesh_update()
+		result = enemy._cut_shape(camera, cut.points, cut.power, [], job.selection, job.topology)
+		enemy.end_budgeted_mesh_update()
+		if enemy.has_budgeted_mesh_update() and not _cut_mesh_owners.has(enemy):
+			_cut_mesh_owners.append(enemy)
+	else:
+		result = enemy.cut_path(camera, cut.points, cut.power)
+	if had_held_fx:
+		enemy.set_meta("held_cut_fx",previous_held_fx)
+	else:
+		enemy.remove_meta("held_cut_fx")
+	var removed := int(result.get("removed",0))
+	if removed == 0: return false
+	if cut.continuous: _add_cut_popup(removed,cut.slash_session)
+	if _tutorial_active(): tutorial.observe_cut(enemy,cut)
+	enemy.set_meta("last_cut", real_clock)
+	if enemy.dead: enemy.set_meta("dead_time", 0.0)
+	return true
+
+
+func _cut_projectiles_on_path(points: PackedVector2Array) -> bool:
 	var hit := false
-	for enemy in enemies.duplicate():
-		if not is_instance_valid(enemy):
-			continue
-		if bool(enemy.get_meta("campaign_staging",false)): continue
-		if enemy.position.z < PLAYER_CUT_MIN_Z or enemy.position.z > PLAYER_CUT_MAX_Z:
-			continue
-		# Snapshot this input's visual style only. Last held segments consumed
-		# on release / guard / speed exhaustion still get held-cut feedback.
-		var had_held_fx: bool = enemy.has_meta("held_cut_fx")
-		var previous_held_fx: Variant = enemy.get_meta("held_cut_fx",false)
-		enemy.set_meta("held_cut_fx",continuous)
-		var result: Dictionary = enemy.cut_path(camera, points, power)
-		if had_held_fx:
-			enemy.set_meta("held_cut_fx",previous_held_fx)
-		else:
-			enemy.remove_meta("held_cut_fx")
-		var removed := int(result.get("removed",0))
-		if removed > 0:
-			hit = true
-			if continuous:
-				_add_cut_popup(removed)
-			enemy.set_meta("last_cut", real_clock)
-			if enemy.dead:
-				enemy.set_meta("dead_time", 0.0)
 	# A returned blast can remove several other shots. Keep this gesture's
 	# identities stable rather than iterating indices into a shrinking array.
 	for projectile: Dictionary in projectiles.duplicate():
@@ -1410,16 +1746,22 @@ func _cut_path(points: PackedVector2Array, continuous: bool, attack_power: float
 		if node.intersects_path(camera, points):
 			_cut_projectile(index)
 			hit = true
-	if hit:
-		cut_total += 1
-		_cut_feedback_kind = "held" if continuous else "light"
-		_cut_feedback_force = 0.65
-		if not continuous:
-			_cut_feedback_force = 1.0-smoothstep(0.07,0.48,real_clock-_last_light_hit_at)
-			_last_light_hit_at = real_clock
+	return hit
 
 
-func _add_cut_popup(cells: int) -> void:
+func _record_cut_feedback(continuous: bool, gesture_time: float) -> void:
+	cut_total += 1
+	_cut_feedback_kind = "held" if continuous else "light"
+	_cut_feedback_force = 0.65
+	if not continuous:
+		_cut_feedback_force = 1.0-smoothstep(0.07,0.48,gesture_time-_last_light_hit_at)
+		_last_light_hit_at = gesture_time
+
+
+func _add_cut_popup(cells: int, slash_session: int) -> void:
+	if (cells >= SLASH_STAMP_MIN_CELLS and slashing and state == "playing"
+			and slash_session == _slash_session and _slash_stamp_session != slash_session):
+		_slash_stamp_session = slash_session
 	if not bool(ui_settings.cut_popups): return
 	if _cut_popups.size() >= CUT_POPUP_SLOTS:
 		_cut_popups.pop_front()
@@ -1581,7 +1923,7 @@ func _projectile_contact_time(projectile: Dictionary, horizon: float) -> float:
 	return time
 
 
-func _begin_guard() -> void:
+func _begin_guard(defer_cut: bool = true) -> void:
 	if state != "playing":
 		return
 	if guard_active:
@@ -1593,7 +1935,7 @@ func _begin_guard() -> void:
 		return
 	_guard_queued = false
 	if slashing:
-		_consume_strokes()
+		_consume_strokes(defer_cut)
 	if left_down:
 		slash_lock = true
 	left_down = false
@@ -1621,7 +1963,7 @@ func _update_guard(real_delta: float, world_delta: float) -> void:
 		guard_cooldown = maxf(0.0,guard_cooldown-real_delta)
 		if guard_cooldown <= 0.0:
 			if not slashing and sword_time <= 0.0: sword.set_pose("sheathed")
-			if _guard_queued: _begin_guard()
+			if _guard_queued: _begin_guard(false)
 	if guard_active:
 		guard_age += world_delta
 		if _guard_tap_released and guard_age >= GUARD_TAP_WINDOW:
@@ -1704,6 +2046,7 @@ func _flush_weapon_currency() -> void:
 
 
 func _finish(won: bool) -> void:
+	_discard_cut_pipeline(false)
 	_flush_weapon_currency()
 	state = "won" if won else "dead"
 	_record_combat(state)
@@ -3356,6 +3699,7 @@ func _update_hud(guard_prediction: Dictionary = {}) -> void:
 		"training": training,"targets":_passive_targets() if state == "playing" and guard_prediction.is_empty() else [],"cut_serial": cut_serial,
 		"guard_targets":guard_prediction.get("targets",[]),"cut_total":cut_total,"cut_feedback_serial":cut_total,
 		"cut_feedback_kind":_cut_feedback_kind,"cut_feedback_force":_cut_feedback_force,
+		"slash_stamp_session":_slash_stamp_session if slashing and _slash_stamp_session == _slash_session else 0,
 		"reflected_kills":reflected_kills,"cut_popups":_active_cut_popups() if state == "playing" else [],
 		"touch_mode": touch_mode,
 		"min_speed": MIN_SPEED, "max_speed": MAX_SPEED,
@@ -3472,6 +3816,8 @@ func _forge_batch(parent: Node3D, groups: Dictionary) -> void:
 		if material.get_meta("no_shadow", false):
 			visual.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		parent.add_child(visual)
+		if parent.has_meta("route_chapter"):
+			_cache_deployment_clearance(instances,transforms)
 	if solid_transforms.is_empty():
 		return
 	if forge_instanced_material == null:
@@ -3491,6 +3837,8 @@ func _forge_batch(parent: Node3D, groups: Dictionary) -> void:
 	visual.multimesh = instances
 	visual.material_override = forge_instanced_material
 	parent.add_child(visual)
+	if parent.has_meta("route_chapter"):
+		_cache_deployment_clearance(instances,solid_transforms)
 
 
 func _build_world() -> void:
@@ -3639,25 +3987,25 @@ void fragment() {
 	add_child(enemy_root)
 
 
+func _cache_deployment_clearance(mesh: MultiMesh, transforms: Array) -> void:
+	# The authored route batches already hold the exact instance transforms.
+	# Select the lifting corridor members while building the route.
+	var unit_bounds := AABB(Vector3.ONE * -0.5, Vector3.ONE)
+	for index in range(transforms.size()):
+		var original: Transform3D = transforms[index]
+		var bounds: AABB = original * unit_bounds
+		if bounds.end.y < 5.4 or bounds.position.x > 9.4 or bounds.end.x < -9.4:
+			continue
+		var centered := absf(original.origin.x) < 1.8
+		var side := (-1.0 if index % 2 == 0 else 1.0) if centered else signf(original.origin.x)
+		var distance := maxf(16.0 if centered else 10.0, 9.4-bounds.position.x if side > 0.0 else bounds.end.x+9.4)
+		_deployment_clearance_members.append({"mesh":mesh,"index":index,"original":original,"offset":Vector3(side*distance,0,0)})
+
+
 func _prepare_deployment_clearance() -> void:
 	if not deployment_clearance.is_empty(): return
 	deployment_clearance_age = 0.0
-	# Existing gantry members slide laterally out of the lifting corridor.
-	# Save exact instance transforms so restarting restores the original route.
-	for segment in road_segments:
-		for root in segment.get_meta("section_roots",[]):
-			for visual in root.get_children():
-				if not visual is MultiMeshInstance3D or visual.multimesh == null: continue
-				var mesh: MultiMesh = visual.multimesh
-				for index in range(mesh.instance_count):
-					var original: Transform3D = mesh.get_instance_transform(index)
-					var bounds: AABB = original*AABB(Vector3.ONE*-0.5,Vector3.ONE)
-					if bounds.end.y < 5.4 or bounds.position.x > 9.4 or bounds.end.x < -9.4: continue
-					var side: float = signf(original.origin.x)
-					if absf(original.origin.x) < 1.8: side = -1.0 if index%2 == 0 else 1.0
-					var distance: float = 16.0 if absf(original.origin.x) < 1.8 else 10.0
-					distance = maxf(distance,9.4-bounds.position.x if side > 0.0 else bounds.end.x+9.4)
-					deployment_clearance.append({"mesh":mesh,"index":index,"original":original,"offset":Vector3(side*distance,0,0)})
+	deployment_clearance = _deployment_clearance_members
 	_record_combat("deployment_gantry_open",null,{"members":deployment_clearance.size()})
 
 
@@ -3681,31 +4029,39 @@ func _update_deployment_clearance(sim_dt: float) -> void:
 func _restore_deployment_clearance() -> void:
 	for member: Dictionary in deployment_clearance:
 		if is_instance_valid(member.mesh): member.mesh.set_instance_transform(int(member.index),member.original)
-	deployment_clearance.clear()
+	deployment_clearance = []
 	deployment_clearance_age = 0.0
 
 
 func _update_road(sim_dt: float) -> void:
+	if sim_dt <= 0.0:
+		return
+	var travel := speed * sim_dt
 	for segment in road_segments:
-		segment.position.z += speed * sim_dt
+		var position: Vector3 = segment.position
+		position.z += travel
 		# Include the caster's ground projection, not just its visible body.
 		# All four chapters project at most 26m forward of the tile origin;
 		# retaining 32m leaves the full shadow behind every allowed view.
-		if segment.position.z > ROAD_RECYCLE_Z:
-			segment.position.z -= ROAD_LOOP_LENGTH * ceilf((segment.position.z - ROAD_RECYCLE_Z) / ROAD_LOOP_LENGTH)
+		if position.z > ROAD_RECYCLE_Z:
+			position.z -= ROAD_LOOP_LENGTH * ceilf((position.z - ROAD_RECYCLE_Z) / ROAD_LOOP_LENGTH)
 			var phase := elapsed / maxf(route_duration,1.0)
 			var section := 3 if phase >= 0.82 else (2 if phase >= 0.55 else (1 if phase >= 0.26 else 0))
 			_set_route_section(segment,section)
-		if segment.position.z >= 0.0 and segment.position.z < 10.0:
+		segment.position = position
+		if position.z >= 0.0 and position.z < 10.0:
 			route_section = int(segment.get_meta("route_section",0))
 	_update_deployment_clearance(sim_dt)
 	_update_speed_flow()
 
 
 func _set_route_section(segment: Node3D, section: int) -> void:
+	var is_industrial := int(segment.get_meta("scenery_series_id",1)) == 1
 	var roots: Array = segment.get_meta("section_roots",[])
 	for index in range(roots.size()):
-		roots[index].visible = index == section and int(segment.get_meta("scenery_series_id",1)) == 1
+		var visible := index == section and is_industrial
+		if roots[index].visible != visible:
+			roots[index].visible = visible
 	segment.set_meta("route_section",section)
 
 
@@ -3775,6 +4131,8 @@ func _add_speed_batch(entries: Array[Dictionary], unshaded: bool) -> void:
 	add_child(visual)
 	var buffer := PackedFloat32Array()
 	buffer.resize(entries.size() * 16)
+	var original_z := PackedFloat64Array()
+	original_z.resize(entries.size())
 	for index in range(entries.size()):
 		var entry: Dictionary = entries[index]
 		var dimensions: Vector3 = entry.size
@@ -3787,12 +4145,13 @@ func _add_speed_batch(entries: Array[Dictionary], unshaded: bool) -> void:
 		buffer[offset + 7] = position.y
 		buffer[offset + 10] = dimensions.z
 		buffer[offset + 11] = position.z
+		original_z[index] = position.z
 		buffer[offset + 12] = color.r
 		buffer[offset + 13] = color.g
 		buffer[offset + 14] = color.b
 		buffer[offset + 15] = color.a
 	multimesh.buffer = buffer
-	speed_flow_batches.append({"multimesh": multimesh, "entries": entries, "buffer": buffer})
+	speed_flow_batches.append({"multimesh":multimesh, "entries":entries, "buffer":buffer, "original_z":original_z})
 
 
 func _build_speed_flow() -> void:
@@ -3819,17 +4178,16 @@ func _build_speed_flow() -> void:
 
 
 func _update_speed_flow() -> void:
-	if is_instance_valid(road_flow_material):
-		road_flow_material.set_shader_parameter("run_distance", run_distance)
-	for batch in speed_flow_batches:
-		var entries: Array = batch.entries
-		var buffer: PackedFloat32Array = batch.buffer
-		for index in range(entries.size()):
-			var entry: Dictionary = entries[index]
-			var position: Vector3 = entry.position
-			buffer[index * 16 + 11] = wrapf(position.z + run_distance, -222.0, 10.0)
-		batch.multimesh.buffer = buffer
-		batch.buffer = buffer
+	if run_distance != _speed_flow_distance:
+		_speed_flow_distance = run_distance
+		if is_instance_valid(road_flow_material):
+			road_flow_material.set_shader_parameter("run_distance", run_distance)
+		for batch in speed_flow_batches:
+			var original_z: PackedFloat64Array = batch.original_z
+			var buffer: PackedFloat32Array = batch.buffer
+			for index in range(original_z.size()):
+				buffer[index * 16 + 11] = wrapf(original_z[index] + run_distance,-222.0,10.0)
+			batch.multimesh.buffer = buffer
 	_update_forge_lights()
 
 
