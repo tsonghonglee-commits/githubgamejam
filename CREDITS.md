@@ -1,6 +1,7 @@
 # 素材来源与署名
 
-当前原型的环境、体素敌人、太刀、界面与音效均由本项目制作，没有引入第三方游戏素材。
+环境、体素敌人、太刀与界面由本项目制作。第二版音频中已核实的配乐作者、来源和许可见 [配乐鸣谢](assets/audio/music_20261128/CREDITS.txt)。
+第二版交付新增的录制音效位于 `assets/audio/sfx_20261128/`。音乐和录制音效各自沿用原有权利与许可。
 Godot 引擎不属于本仓库原创内容，其许可和署名见 [Godot License](https://godotengine.org/license/)。
 
 添加素材时填写下表，并将要求保留的许可证放入素材对应目录。
@@ -46,3 +47,14 @@ v0.9.7 的双深置反应堆 Boss、盾护机、截击机、布雷机、实体�
 v0.9.8 的确定性波次计划 `scripts/encounter_director.gd`、Boss 安全清场 / 双护卫编排、盾叶开放窗口与两发后坐均为本项目原创程序逻辑；复用原有体素、爆炸和合成音效，没有引入第三方游戏资产或变更原有许可。
 
 v0.14.14 的 `assets/fonts/SlayUI-Japanese.otf` 与 `assets/fonts/SlayUI-Korean.otf` 由 [Noto Sans CJK 2.004](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004) 的日文与韩文 Regular 版重命名并裁剪字形。© 2014–2021 Adobe，按 [SIL Open Font License 1.1](assets/fonts/OFL-Noto.txt) 分发。
+
+Web 版的 `assets/fonts/SlayUI-Chinese.otf` 同样使用 Noto Sans CJK 2.004 的简体中文 Regular 版，并按同一字体许可证分发。
+
+
+v0.14.17 的 `assets/audio/sfx_20261126/` 为用户提供的定制音效，来源为 `SlayTheHighway_SFXs_Assets_112526.zip`。21 个 WAV 由音效合作者制作，作者署名待补充，音频权利归原作者。素材未改动原始音频内容，文件名按用途整理。
+
+v0.14.18 的标题 Logo 与应用图标使用用户提供的原稿「组 29.png」。标题底图及 itch 宣传图取自本项目既有 Godot 实机截图。宣发图中的黑白红排版与 Logo 位于截图之外。
+
+v0.14.19 的标题分层沿用用户提供的白色「斬」及红色英文原稿。毛笔风格界面字使用 [Knewave](https://github.com/google/fonts/tree/main/ofl/knewave) 和 [Ma Shan Zheng](https://github.com/google/fonts/tree/main/ofl/mashanzheng) 的简体中文字形子集。两款字体均按 SIL Open Font License 1.1 分发，许可文件随包提供。
+
+本地像素界面使用 [Fusion Pixel 12px 比例版 2026.11.10](https://github.com/TakWolf/fusion-pixel-font/releases/tag/2026.11.10) 的拉丁、简中、日语和韩语字形子集，重命名为 Slay Pixel。上游 OFL 1.1 许可及所用字体的许可副本随资源提供。

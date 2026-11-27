@@ -2,7 +2,27 @@ class_name PrototypeAudio
 extends Node
 
 const SAMPLE_RATE := 44100
-const VOICES := 24
+const VOICES := 31
+const MUSIC_DIRECTORY := "res://assets/audio/music_20261128/"
+const MUSIC_FADE_SECONDS := 0.45
+const THREAT_LOOP = preload("res://assets/audio/sfx_20261128/threat_loop.wav")
+const RECORDED_GAIN_DB := 6.020599913279624 # Twice the linear amplitude.
+const RECORDED_SOUNDS := {
+	"ui_start": [preload("res://assets/audio/sfx_20261128/ui_start.wav")],
+	"ui_end": [preload("res://assets/audio/sfx_20261128/ui_end.wav")],
+	"ui_hover": [preload("res://assets/audio/sfx_20261128/ui_hover.wav")],
+	"ui_click": [preload("res://assets/audio/sfx_20261128/ui_click.wav")],
+	"projectile_flight": [preload("res://assets/audio/sfx_20261128/projectile_01.wav"), preload("res://assets/audio/sfx_20261128/projectile_02.wav"), preload("res://assets/audio/sfx_20261128/projectile_03.wav"), preload("res://assets/audio/sfx_20261128/projectile_04.wav")],
+	"blade_whoosh": [preload("res://assets/audio/sfx_20261126/light_01.wav"), preload("res://assets/audio/sfx_20261126/light_02.wav"), preload("res://assets/audio/sfx_20261126/light_03.wav"), preload("res://assets/audio/sfx_20261126/light_04.wav")],
+	"held_slash": [preload("res://assets/audio/sfx_20261126/held_01.wav"), preload("res://assets/audio/sfx_20261126/held_02.wav"), preload("res://assets/audio/sfx_20261126/held_03.wav"), preload("res://assets/audio/sfx_20261126/held_04.wav")],
+	"parry_clash": [preload("res://assets/audio/sfx_20261126/block_01.wav"), preload("res://assets/audio/sfx_20261126/block_02.wav"), preload("res://assets/audio/sfx_20261126/block_03.wav")],
+	"unsheathe": [preload("res://assets/audio/sfx_20261126/draw_01.wav"), preload("res://assets/audio/sfx_20261126/draw_02.wav")],
+	"sheathe": [preload("res://assets/audio/sfx_20261126/sheathe_01.wav"), preload("res://assets/audio/sfx_20261126/sheathe_02.wav")],
+	"hit": [preload("res://assets/audio/sfx_20261126/hit_01.wav"), preload("res://assets/audio/sfx_20261126/hit_02.wav"), preload("res://assets/audio/sfx_20261126/hit_03.wav"), preload("res://assets/audio/sfx_20261126/hit_04.wav")],
+	"missile_explosion": [preload("res://assets/audio/sfx_20261126/missile_explosion.wav")],
+	"missile_explosion_reflected": [preload("res://assets/audio/sfx_20261126/missile_explosion.wav")],
+}
+const SWORD_LOOP = preload("res://assets/audio/sfx_20261126/sword_loop.wav")
 const BOSS_ENTRY_EVENTS := ["entry_ink", "entry_cyber", "entry_sea", "entry_empire"]
 const WEAPON_EVENTS := ["red_draw","red_dock","plasma_ignite","plasma_cross","heavy_charge","heavy_release","heavy_wave"]
 const EVENT_NAMES := ["slash", "unsheathe", "blade_whoosh", "sheathe", "guard_raise", "guard_release", "hit", "kill", "parry", "perfect", "hurt", "gear", "start", "win", "lose", "windup", "enemy_swing", "ranged_charge", "ranged_fire", "boss_charge", "parry_clash", "explosion", "explosion_reflected", "flyby", "carrier_engine", "boss_release", "heavy_land", "boss_ink_break", "boss_cyber_arc", "boss_sea_rupture", "boss_ship_collapse"]
@@ -29,6 +49,22 @@ var _runner_high_gain := 0.0
 var _runner_low_target := 0.0
 var _runner_high_target := 0.0
 var _runner_cue_duck := 0.0
+var _sample_cursors: Dictionary = {}
+var _held_player: AudioStreamPlayer
+var _held_filter: AudioEffectLowPassFilter
+var _held_bus := ""
+var _held_active := false
+var _held_travel := 0.0
+var _held_gain := 0.0
+var _held_speed := 0.0
+var _music: Array[AudioStreamPlayer] = []
+var _music_levels: Array[float] = [0.0, 0.0]
+var _music_track := ""
+var _music_current := -1
+var _music_paused := false
+var _threat_player: AudioStreamPlayer
+var _threat_gain := 0.0
+var _threat_target := 0.0
 
 
 func _ready() -> void:
@@ -40,6 +76,20 @@ func _ready() -> void:
 		add_child(player)
 		_players.append(player)
 	_setup_runner_layers()
+	_setup_held_loop()
+	for index in range(2):
+		var player := AudioStreamPlayer.new()
+		player.name = "Music%s" % index
+		add_child(player)
+		_music.append(player)
+	_threat_player = AudioStreamPlayer.new()
+	_threat_player.name = "ThreatWarning"
+	var warning := THREAT_LOOP.duplicate() as AudioStreamWAV
+	warning.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	warning.loop_begin = 0
+	warning.loop_end = roundi(warning.get_length() * warning.mix_rate)
+	_threat_player.stream = warning
+	add_child(_threat_player)
 
 
 func _process(delta: float) -> void:
@@ -50,9 +100,81 @@ func _process(delta: float) -> void:
 		if player.playing and str(player.get_meta("event", "")) in ["slash", "blade_whoosh"]:
 			player.volume_db = float(player.get_meta("base_gain_db", -18.0)) - 7.0 * clampf(_contact_duck / 0.09, 0.0, 1.0)
 	_update_runner_layers(real_dt)
+	_update_held_loop(real_dt)
+	_update_music(real_dt)
+	_update_threat(real_dt)
+
+
+func set_music(track: String, paused: bool = false) -> void:
+	if _music.is_empty():
+		return
+	if track != _music_track:
+		_music_track = track
+		if track.is_empty():
+			_music_current = -1
+		else:
+			var stream := load(MUSIC_DIRECTORY + track + ".ogg") as AudioStreamOggVorbis
+			if stream != null:
+				stream.loop = true
+				_music_current = 1 if _music_current == 0 else 0
+				var player := _music[_music_current]
+				player.stop()
+				player.stream = stream
+				_music_levels[_music_current] = 0.0
+				player.volume_db = -80.0
+				player.play()
+	if _music_paused != paused:
+		_music_paused = paused
+		for player in _music:
+			player.stream_paused = paused
+
+
+func _update_music(real_dt: float) -> void:
+	if _music_paused:
+		return
+	for index in range(_music.size()):
+		var player := _music[index]
+		if player.stream == null:
+			continue
+		var target := 1.0 if index == _music_current else 0.0
+		var level := move_toward(_music_levels[index], target, real_dt / MUSIC_FADE_SECONDS)
+		_music_levels[index] = level
+		if level <= 0.0 and target == 0.0:
+			player.stop()
+			player.stream = null
+		else:
+			player.volume_db = linear_to_db(maxf(level, 0.0001))
+
+
+func set_threat_warning(urgency: float) -> void:
+	_threat_target = clampf(urgency, 0.0, 1.0)
+	if _threat_target == 0.0 and is_instance_valid(_threat_player) and _threat_player.playing:
+		_threat_player.stop()
+		_threat_gain = 0.0
+
+
+func _update_threat(real_dt: float) -> void:
+	if _threat_target <= 0.0:
+		return
+	_threat_gain = move_toward(_threat_gain, _threat_target, real_dt * 18.0)
+	_threat_player.volume_db = -12.0 + linear_to_db(maxf(_threat_gain, 0.0001))
+	if not _threat_player.playing:
+		_threat_player.play()
 
 
 func _exit_tree() -> void:
+	for player in _music:
+		player.stop()
+		player.stream = null
+	if is_instance_valid(_threat_player):
+		_threat_player.stop()
+		_threat_player.stream = null
+	if is_instance_valid(_held_player):
+		_held_player.stop()
+		_held_player.stream = null
+	var held_bus_index := AudioServer.get_bus_index(_held_bus)
+	if held_bus_index > 0:
+		AudioServer.remove_bus(held_bus_index)
 	for layer in [_runner_wind_low, _runner_wind_high]:
 		if is_instance_valid(layer):
 			layer.stop()
@@ -74,7 +196,8 @@ func _exit_tree() -> void:
 
 
 func play_event(kind: String, intensity: float = 1.0) -> void:
-	if not _sounds.has(kind) or _players.is_empty():
+	var recorded := RECORDED_SOUNDS.has(kind)
+	if (not recorded and not _sounds.has(kind)) or _players.is_empty():
 		return
 	var now := Time.get_ticks_msec()
 	var frame := Engine.get_process_frames()
@@ -86,15 +209,18 @@ func play_event(kind: String, intensity: float = 1.0) -> void:
 	match kind:
 		"slash": minimum_gap = 74 if intensity <= 0.55 else 35
 		"blade_whoosh": minimum_gap = 82
+		"held_slash": minimum_gap = 180
 		"unsheathe", "sheathe", "guard_raise", "guard_release": minimum_gap = 48
 		"red_draw", "red_dock", "plasma_ignite", "plasma_cross", "heavy_charge", "heavy_release", "heavy_wave": minimum_gap = 65
 		"hit": minimum_gap = 38
 		"kill": minimum_gap = 24
 		"gear": minimum_gap = 70
+		"projectile_flight": minimum_gap = 35
+		"ui_hover": minimum_gap = 65
 		"windup", "ranged_charge", "boss_charge": minimum_gap = 90
 		"enemy_swing", "ranged_fire": minimum_gap = 35
 		"parry_clash": minimum_gap = 35
-		"explosion", "explosion_reflected": minimum_gap = 40
+		"explosion", "explosion_reflected", "missile_explosion", "missile_explosion_reflected": minimum_gap = 40
 		"flyby": minimum_gap = 150
 		"carrier_engine": minimum_gap = 1600
 		"boss_release", "heavy_land": minimum_gap = 120
@@ -108,16 +234,19 @@ func play_event(kind: String, intensity: float = 1.0) -> void:
 	var pool := Vector2i(20, 2)
 	match kind:
 		"hit", "hurt": pool = Vector2i(0, 4)
-		"kill", "explosion": pool = Vector2i(4, 3)
+		"kill", "explosion", "missile_explosion": pool = Vector2i(4, 3)
 		# Real reflected impacts keep two finite voices, so simultaneous sever
 		# callbacks cannot steal the low pressure / tearing-metal blast tail.
-		"explosion_reflected": pool = Vector2i(22, 2)
+		"explosion_reflected", "missile_explosion_reflected": pool = Vector2i(22, 2)
 		"parry", "perfect", "parry_clash": pool = Vector2i(7, 3)
 		"windup", "enemy_swing", "ranged_charge", "ranged_fire", "boss_charge": pool = Vector2i(10, 2)
 		"unsheathe", "sheathe", "guard_raise", "guard_release": pool = Vector2i(12, 3)
 		"red_draw", "red_dock", "plasma_ignite", "plasma_cross", "heavy_charge", "heavy_release", "heavy_wave": pool = Vector2i(12, 3)
-		"slash", "blade_whoosh": pool = Vector2i(15, 5)
+		"slash", "blade_whoosh", "held_slash": pool = Vector2i(15, 5)
 		"flyby", "carrier_engine", "boss_release": pool = Vector2i(20, 2)
+		"projectile_flight": pool = Vector2i(24, 3)
+		"ui_hover", "ui_click": pool = Vector2i(27, 2)
+		"ui_start", "ui_end": pool = Vector2i(29, 2)
 		"heavy_land": pool = Vector2i(4, 3)
 		"boss_ink_break", "boss_cyber_arc", "boss_sea_rupture", "boss_ship_collapse": pool = Vector2i(20, 2)
 	var cursor: int = int(_voice_cursors.get(pool.x, 0))
@@ -130,7 +259,13 @@ func play_event(kind: String, intensity: float = 1.0) -> void:
 	_voice_cursors[pool.x] = (voice - pool.x + 1) % pool.y
 	var player := _players[voice]
 	player.stop()
-	player.stream = _sounds[kind]
+	if recorded:
+		var variants: Array = RECORDED_SOUNDS[kind]
+		var sample_index: int = int(_sample_cursors.get(kind, 0)) % variants.size()
+		player.stream = variants[sample_index]
+		_sample_cursors[kind] = sample_index + 1
+	else:
+		player.stream = _sounds[kind]
 	_variation += 1
 	var variation: float = [-0.025, 0.018, -0.008, 0.033][_variation % 4]
 	player.pitch_scale = clampf(0.97 + intensity * 0.035 + variation, 0.85, 1.15)
@@ -140,7 +275,7 @@ func play_event(kind: String, intensity: float = 1.0) -> void:
 		player.pitch_scale = 0.94 + intensity * 0.025 + variation
 	elif kind == "hit":
 		player.volume_db += 0.5
-	elif kind == "explosion_reflected":
+	elif kind in ["explosion_reflected", "missile_explosion_reflected"]:
 		player.volume_db += 2.0
 		player.pitch_scale = 0.92 + intensity * 0.025 + variation
 	elif kind == "carrier_engine":
@@ -162,8 +297,16 @@ func play_event(kind: String, intensity: float = 1.0) -> void:
 	if kind in ["windup", "ranged_charge", "boss_charge"]:
 		player.volume_db -= 4.0
 		_runner_cue_duck = 0.26
-	if kind in ["hit", "kill", "parry_clash", "explosion_reflected"]:
-		_contact_duck = 0.14 if kind == "explosion_reflected" else 0.09
+	if kind == "held_slash":
+		player.volume_db -= 5.0
+	if kind.begins_with("ui_"):
+		player.pitch_scale = 1.0
+		if kind == "ui_hover":
+			player.volume_db -= 4.0
+	elif recorded and kind != "projectile_flight":
+		player.volume_db += RECORDED_GAIN_DB
+	if kind in ["hit", "kill", "parry_clash", "explosion_reflected", "missile_explosion_reflected"]:
+		_contact_duck = 0.14 if kind in ["explosion_reflected", "missile_explosion_reflected"] else 0.09
 	if kind in ["kill", "parry_clash"]:
 		_strong_contact_frame = frame
 		for contact_voice in _players:
@@ -175,6 +318,60 @@ func play_event(kind: String, intensity: float = 1.0) -> void:
 	if kind in ["slash", "blade_whoosh"]:
 		player.volume_db -= 7.0 * clampf(_contact_duck / 0.09, 0.0, 1.0)
 	player.play()
+
+
+func _setup_held_loop() -> void:
+	_held_bus = "SwordMotion_%d" % get_instance_id()
+	AudioServer.add_bus()
+	var bus_index := AudioServer.bus_count - 1
+	AudioServer.set_bus_name(bus_index, _held_bus)
+	AudioServer.set_bus_send(bus_index, "Master")
+	_held_filter = AudioEffectLowPassFilter.new()
+	_held_filter.cutoff_hz = 1800.0
+	AudioServer.add_bus_effect(bus_index, _held_filter)
+	_held_player = AudioStreamPlayer.new()
+	_held_player.name = "HeldSwordLoop"
+	var stream := SWORD_LOOP.duplicate() as AudioStreamWAV
+	stream.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	stream.loop_begin = 0
+	stream.loop_end = roundi(stream.get_length() * stream.mix_rate)
+	_held_player.stream = stream
+	_held_player.bus = _held_bus
+	_held_player.volume_db = -80.0
+	add_child(_held_player)
+
+
+func set_held_active(active: bool) -> void:
+	_held_active = active
+	if not active:
+		_held_travel = 0.0
+		_held_gain = 0.0
+		_held_speed = 0.0
+		if is_instance_valid(_held_player):
+			_held_player.stop()
+
+
+func add_held_motion(viewport_heights: float) -> void:
+	if _held_active:
+		_held_travel += maxf(viewport_heights, 0.0)
+
+
+func _update_held_loop(real_dt: float) -> void:
+	if not _held_active:
+		return
+	# Normalize by viewport height and real time, independent of slow motion.
+	var speed := clampf(_held_travel / maxf(real_dt, 0.001) / 2.0, 0.0, 1.0)
+	_held_travel = 0.0
+	_held_speed = lerpf(_held_speed, speed, 1.0 - exp(-real_dt * 18.0))
+	var target := 0.30 * sqrt(speed) if speed > 0.015 else 0.0
+	_held_gain = lerpf(_held_gain, target, 1.0 - exp(-real_dt * (24.0 if target > _held_gain else 20.0)))
+	_held_player.pitch_scale = lerpf(0.82, 1.18, _held_speed)
+	_held_filter.cutoff_hz = lerpf(1800.0, 14000.0, _held_speed)
+	_held_player.volume_db = linear_to_db(maxf(_held_gain, 0.00001)) + RECORDED_GAIN_DB - 7.0 * clampf(_contact_duck / 0.09, 0.0, 1.0)
+	if _held_gain > 0.001 and not _held_player.playing:
+		_held_player.play()
+	elif _held_gain <= 0.001 and _held_player.playing:
+		_held_player.stop()
 
 
 func set_runner_motion(speed: float, sim_dt: float, active: bool, world_scale: float = 1.0) -> void:

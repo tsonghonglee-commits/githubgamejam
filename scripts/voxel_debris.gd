@@ -153,6 +153,10 @@ func service_initial_mesh() -> bool:
 	return true
 
 
+func initial_mesh_work_finished() -> bool:
+	return _initial_mesh_task < 0 or WorkerThreadPool.is_task_completed(_initial_mesh_task)
+
+
 func _discard_initial_mesh() -> void:
 	if _initial_mesh_task >= 0:
 		WorkerThreadPool.wait_for_task_completion(_initial_mesh_task)
@@ -188,8 +192,8 @@ func get_screen_bounds(camera: Camera3D) -> Rect2:
 	return Rect2() if low.x == INF else Rect2(low, high - low)
 
 
-func cut_path(camera: Camera3D, points: PackedVector2Array, power: float = 1.0) -> Dictionary:
-	return _cut_shape(camera, points, power)
+func cut_path(camera: Camera3D, points: PackedVector2Array, power: float = 1.0, skip_segment: int = -1) -> Dictionary:
+	return _cut_shape(camera, points, power, [], skip_segment)
 
 
 func cut_blade_sweep(camera: Camera3D, frames: Array, power: float = 1.0) -> Dictionary:
@@ -198,7 +202,7 @@ func cut_blade_sweep(camera: Camera3D, frames: Array, power: float = 1.0) -> Dic
 	return _cut_shape(camera, blade_motion_points(frames), power, frames)
 
 
-func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = []) -> Dictionary:
+func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = [], skip_segment: int = -1) -> Dictionary:
 	if cells.is_empty() or points.size() < 2 or is_queued_for_deletion():
 		return {"removed": 0, "killed": false}
 	var reference := get_aim_point()
@@ -210,6 +214,7 @@ func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blad
 	var regions: Array[Dictionary] = []
 	if blade_frames.is_empty():
 		for index in range(points.size() - 1):
+			if index == skip_segment: continue
 			if _segment_overlaps_rect(points[index], points[index + 1], screen_bounds):
 				segments.append(index)
 	else:
@@ -231,7 +236,7 @@ func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blad
 			particle_sources.append(world_point)
 	if removed.is_empty():
 		return {"removed": 0, "killed": false}
-	var stroke := _longest_stroke(points)
+	var stroke := _longest_stroke(points, skip_segment)
 	var stroke_direction := stroke.normalized()
 	emit_cut_particles(get_parent(), camera, particle_sources, stroke, cell_size, "debris")
 	for coordinate in removed:
@@ -1077,9 +1082,10 @@ func _cell_point(coordinate: Vector3i) -> Vector3:
 	return _origin + Vector3(coordinate) * cell_size
 
 
-func _longest_stroke(points: PackedVector2Array) -> Vector2:
+func _longest_stroke(points: PackedVector2Array, skip_segment: int = -1) -> Vector2:
 	var result := Vector2.ZERO
 	for index in range(points.size() - 1):
+		if index == skip_segment: continue
 		var stroke := points[index + 1] - points[index]
 		if stroke.length_squared() > result.length_squared():
 			result = stroke

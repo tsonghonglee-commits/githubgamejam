@@ -81,7 +81,7 @@ func handle_event(event: InputEvent) -> bool:
 		if family == "heavy" and action == "blade" and game.weapon_combat.steer(event.relative):
 			return true
 		if (action == "blade" or (family == "dual" and action == "attack")) and game.slashing and game.left_down:
-			game.mobile_drag_blade(event.relative)
+			game.drag_blade(event.relative)
 		elif action == "look" and not game.slashing:
 			game.mobile_look_drag(event.relative)
 		return true

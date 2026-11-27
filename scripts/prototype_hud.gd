@@ -3,6 +3,7 @@ extends Control
 
 const Locale = preload("res://scripts/game_locale.gd")
 const StorePreview = preload("res://scripts/weapon_store_preview.gd")
+const TitleArt = preload("res://scripts/title_screen_art.gd")
 
 signal ui_action(action: StringName, value: Variant)
 signal ui_feedback(kind: StringName)
@@ -23,10 +24,15 @@ const UI_ACCENT := Color("ff704f")
 const UI_INK := Color("101319")
 const MENU_RED := Color("ed5241")
 const MENU_VOLUME_RECT := Rect2(108, 255, 548, 40)
+const MENU_SLASH_DRAG_RECT := Rect2(728, 255, 444, 40)
+const MENU_LOW_PERFORMANCE_RECT := Rect2(728, 521, 464, 116)
+const LOW_PERFORMANCE_MODE_DEFAULT := true
+const SLASH_DRAG_RANGE := Vector2(0.5, 2.0)
 const MENU_NAV_RECT := Rect2(90, 312, 342, 43)
 const MENU_NAV_STEP := 51.0
+const MENU_FONT_GRID := 12
 const MENU_ACTION_DELAY := 0.10
-const TITLE_GATE_TRACK := Rect2(384,582,512,3)
+const TITLE_GATE_TRACK := Rect2(410,646,460,3)
 const GEAR_COLORS := [Color(0.35, 0.79, 0.76), Color(0.47, 0.94, 0.75), Color(1.0, 0.72, 0.31), Color(1.0, 0.35, 0.26)]
 const LETTERBOX_HEIGHT := 88.0
 const CUT_SHAKE_LIFETIME := 0.28
@@ -46,8 +52,10 @@ const POPUP_HEIGHT := [132.0,174.0,132.0]
 
 var _snapshot: Dictionary = {}
 var _font: Font
+var _menu_text_to_pixels := Transform2D.IDENTITY
+var _menu_text_to_local := Transform2D.IDENTITY
+var _menu_text_scale := 0.0
 var _number_font: FontVariation
-var _title_font: FontVariation
 var _number_transform := Transform2D.IDENTITY
 var _popup_canvas: Node2D
 var _adaptive_slash_canvas: Node2D
@@ -74,15 +82,18 @@ var _contact_direction := Vector2.RIGHT
 var _contact_kind := "hit"
 var _ui_page := "home"
 var _ui_focus := 0
+var _ui_hover := -1
 var _ui_pointer := Vector2(640,360)
 var _ui_press_button := -1
 var _ui_touch_index := -1
-var _ui_slider_drag := false
-var _ui_volume_preview := 1.0
+var _ui_slider_drag: Dictionary = {}
+var _ui_slider_preview := 1.0
 var _ui_pending: Dictionary = {}
 var _ui_focus_amounts := PackedFloat32Array([0,0,0,0,0,0])
 var _title_entered := false
 var _title_age := 0.0
+var _title_return_rows_age := 1.0
+var _title_art := TitleArt.new()
 var _ui_action_count := 0
 var _ui_last_action := ""
 var _ui_last_activation_kind := ""
@@ -96,13 +107,11 @@ func _ready() -> void:
 	_number_font = FontVariation.new()
 	_number_font.base_font = ThemeDB.fallback_font
 	_number_font.variation_embolden = 0.75
-	_title_font = FontVariation.new()
-	_title_font.base_font = _font
-	_title_font.variation_embolden = 0.22
 	_prepare_adaptive_slash()
 	_prepare_popup_digits()
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_title_art.attach_gate_background(self)
 
 
 func _prepare_adaptive_slash() -> void:
@@ -200,6 +209,10 @@ func _process(delta: float) -> void:
 			_trails.remove_at(index)
 	if _title_entered:
 		_title_age = minf(1.0,_title_age+real_delta)
+	if _title_return_rows_age < 1.0 and _is_title_home() and bool(_snapshot.get("menu_ready", false)):
+		_title_return_rows_age = minf(1.0, _title_return_rows_age + real_delta)
+	var gate_active := str(_snapshot.get("state", "menu")) == "menu" and _ui_page == "home"
+	_title_art.update_gate_background(gate_active, smoothstep(0.0, 0.43, _title_age))
 	for index in _ui_focus_amounts.size():
 		_ui_focus_amounts[index] = move_toward(_ui_focus_amounts[index],1.0 if index == _ui_focus else 0.0,real_delta*9.0)
 	if not _ui_pending.is_empty():
@@ -213,10 +226,7 @@ func _process(delta: float) -> void:
 
 
 func set_snapshot(data: Dictionary) -> void:
-	var localized_font := Locale.ui_font(Locale.current)
-	if _font != localized_font:
-		_font = localized_font
-		_title_font.base_font = _font
+	_font = Locale.ui_font(Locale.current)
 	var state := str(data.get("state","menu"))
 	var previous_state := str(_snapshot.get("state","menu"))
 	if state != previous_state:
@@ -268,9 +278,11 @@ func set_snapshot(data: Dictionary) -> void:
 		_trails.clear()
 		_contact_age = 10.0
 	elif path.size() >= 2 and alpha > 0.15 and (serial != _last_cut_serial or path != _last_path or alpha > _last_blade_alpha + 0.15):
-		# One contact path only. Blade root / tip trajectories are construction
-		# data and must never turn into two parallel apparent attacks.
 		_trails.append({"path": path.duplicate(), "age": 0.0})
+		var paths: Array = data.get("blade_paths", [])
+		for index in range(1, paths.size()):
+			var partner: PackedVector2Array = paths[index]
+			_trails.append({"path": partner.duplicate(), "age": 0.0})
 		while _trails.size() > 8:
 			_trails.pop_front()
 	_last_path = path
@@ -311,6 +323,10 @@ func _draw() -> void:
 		_draw_held_cut_popups(scale_factor)
 		_draw_tutorial(scale_factor)
 		_draw_weapon_trial()
+		if bool(_snapshot.get("awaiting_pointer_lock",false)):
+			var catch_cursor := Rect2(418,313,444,82)
+			draw_colored_polygon(_menu_card_points(catch_cursor),Color(UI_INK,0.94))
+			_text_center(Vector2(640,361),"点击游戏画面以捕获鼠标",21,UI_PAPER,412)
 	else:
 		_draw_menu()
 	draw_set_transform(Vector2.ZERO)
@@ -676,7 +692,7 @@ func _draw_tutorial(scale_factor: Vector2) -> void:
 		var span := 420.0/total
 		var bar := Rect2(52.0+float(index)*span,111.0,span-4.0,2.0)
 		draw_rect(bar,Color(accent,alpha*(1.0 if index < step else 0.19)))
-	_title_text(Vector2(52,147),str(lesson.get("title","")),25,Color(UI_PAPER,alpha),345)
+	_text(Vector2(52,147),str(lesson.get("title","")),25,Color(UI_PAPER,alpha),345)
 	_text_right(Vector2(470,143),"%02d / %02d"%[step,total],13,Color(MENU_MUTED,alpha))
 	_text(Vector2(52,178),str(lesson.get("prompt","")),18,Color(UI_PAPER,alpha),417)
 	var detail := Locale.text(str(lesson.get("detail","")))
@@ -743,7 +759,7 @@ func _draw_weapon_trial() -> void:
 	var alpha := lerpf(1.0,0.20,_hilt_clearance(panel))
 	draw_rect(panel,Color(UI_INK,0.88*alpha))
 	draw_line(panel.position,panel.position+Vector2(52,0),Color(finish.color,alpha),3.0)
-	_title_text(Vector2(52,138),str(finish.name),24,Color(UI_PAPER,alpha),285)
+	_text(Vector2(52,138),str(finish.name),24,Color(UI_PAPER,alpha),285)
 	_text_right(Vector2(464,136),"武器试用",14,Color(MENU_MUTED,alpha))
 	var controls: Array = finish.get("touch_controls" if bool(_snapshot.get("touch_mode",false)) else "controls",[])
 	for index in controls.size():
@@ -753,70 +769,69 @@ func _draw_weapon_trial() -> void:
 func _draw_menu() -> void:
 	var state := str(_snapshot.get("state", "menu"))
 	var home := _ui_page == "home"
-	if state == "menu" and home and not _title_entered:
-		_draw_title_gate()
-		return
-	_draw_menu_backdrop(state == "menu",home)
 	if state == "menu" and home:
-		_draw_title_page()
+		_title_art.draw_title(self, _animation_time, smoothstep(0.0, 0.43, _title_age))
+		if _title_entered:
+			_draw_title_page()
+		else:
+			_draw_title_gate()
 		return
-	_text(Vector2(88, 88), "SLAY THE HIGHWAY", 14, MENU_MUTED)
+	var local_to_pixels := get_viewport_transform() * get_global_transform()
+	_menu_text_to_pixels = local_to_pixels * _number_transform
+	_menu_text_to_local = local_to_pixels.affine_inverse()
+	_menu_text_scale = _menu_text_to_pixels.y.length()
+	_draw_menu_backdrop()
+	_text(Vector2(88, 88), "SLAY THE HIGHWAY", 20, MENU_MUTED)
 	match _ui_page:
 		"settings":
-			_text(Vector2(85, 173), "设置", 60, UI_PAPER)
+			_text(Vector2(85, 173), "设置", 60, UI_PAPER, 1100.0)
 			_draw_settings_page()
 		"controls":
-			_text(Vector2(85, 173), "操作指南", 60, UI_PAPER)
+			_text(Vector2(85, 173), "操作指南", 60, UI_PAPER, 1100.0)
 			_draw_controls_page()
 		"store":
-			_text(Vector2(85, 173), "商店", 60, UI_PAPER)
+			_text(Vector2(85, 173), "商店", 60, UI_PAPER, 1100.0)
 			_draw_store_page()
 		"quit_confirm":
-			_text(Vector2(85, 173), "退出游戏？", 60, UI_PAPER)
+			_text(Vector2(85, 173), "退出游戏？", 60, UI_PAPER, 1100.0)
 		_:
 			var title := "暂停" if state == "paused" else ("行程结束" if state == "dead" else "突破完成")
-			_text(Vector2(84, 215), title, 80, UI_PAPER)
+			_text(Vector2(84, 215), title, 80, UI_PAPER, 1100.0)
 			_draw_result_stats()
 	_draw_ui_buttons()
 	draw_line(Vector2(88, 650), Vector2(1192, 650), Color(UI_PAPER, 0.22))
 	var hint := _navigation_hint()
 	if _ui_page == "settings":
-		hint = "触碰切换 · 拖动滑块调音量" if bool(_snapshot.get("touch_mode",false)) else "拖动滑块或按 ← → 调音量    ·    ↑ ↓  选择"
-	_text(Vector2(88, 680), hint, 15, MENU_MUTED)
+		hint = "触碰切换 · 拖动滑块调节" if bool(_snapshot.get("touch_mode",false)) else "拖动滑块或按 ← → 调节    ·    ↑ ↓  选择"
+	_text(Vector2(88, 682), hint, 20, MENU_MUTED, 864)
 	if not bool(_snapshot.get("touch_mode",false)):
-		_text_right(Vector2(1192,680),"Esc  继续" if home and state == "paused" else "Esc  返回",15,UI_PAPER)
+		_text_right(Vector2(1192,682),"Esc  继续" if home and state == "paused" else "Esc  返回",20,UI_PAPER)
+	_menu_text_scale = 0.0
 
 
-func _draw_menu_backdrop(title_screen: bool, home: bool) -> void:
-	var title_home := title_screen and home
+func _draw_menu_backdrop() -> void:
 	var left := Color("0a0c0f")
-	var right := Color(left,0.03 if title_home else 0.65)
-	var middle := Color(left,0.82 if title_home else 0.94)
-	var stops := [0.0,370.0 if title_home else 710.0,800.0 if title_home else 1192.0,REFERENCE_SIZE.x]
+	var right := Color(left,0.65)
+	var middle := Color(left,0.94)
+	var stops := [0.0,710.0,1192.0,REFERENCE_SIZE.x]
 	var colors := [Color(left,0.92),middle,right,right]
 	for index in range(stops.size() - 1):
 		var x0: float = stops[index]
 		var x1: float = stops[index + 1]
 		draw_polygon(PackedVector2Array([Vector2(x0, 0), Vector2(x1, 0), Vector2(x1, 720), Vector2(x0, 720)]),
 			PackedColorArray([colors[index], colors[index + 1], colors[index + 1], colors[index]]))
-	if not title_home:
-		draw_rect(Rect2(0,650,1280,70),Color(UI_INK,0.77))
+	draw_rect(Rect2(0,650,1280,70),Color(UI_INK,0.77))
 
 
 func _draw_title_page() -> void:
-	draw_rect(Rect2(0,0,1280,40),Color("090b0d"))
-	draw_rect(Rect2(0,664,1280,56),Color("090b0d"))
-	draw_line(Vector2(88,664),Vector2(1192,664),Color(UI_PAPER,0.19))
-	if Locale.current == "zh_CN":
-		_title_text(Vector2(79,225),"杀路",138,UI_PAPER)
-		_title_text(Vector2(89,264),"SLAY THE HIGHWAY",20,UI_PAPER)
-	else:
-		_title_text(Vector2(86,171),"SLAY THE",70,UI_PAPER,410)
-		_title_text(Vector2(86,249),"HIGHWAY",80,UI_PAPER,410)
-	draw_line(Vector2(89,286),Vector2(430,286),Color(UI_PAPER,0.19))
-	draw_line(Vector2(89,286),Vector2(141,286),MENU_RED,2.0)
+	if not bool(_snapshot.get("menu_ready", false)):
+		_draw_title_gate()
+		return
+	var alpha := smoothstep(0.12, 0.55, _title_age)
+	draw_line(Vector2(100,664),Vector2(1176,664),Color(TitleArt.PAPER,0.22 * alpha))
+	draw_line(Vector2(100,664),Vector2(145,664),Color(TitleArt.RED,alpha),2.0)
 	_draw_title_rows()
-	_text(Vector2(90,697),_navigation_hint(),14,MENU_MUTED)
+	_text(Vector2(100,691),_navigation_hint(),14,Color(TitleArt.PAPER,0.71 * alpha))
 
 
 func _draw_title_rows() -> void:
@@ -829,19 +844,27 @@ func _draw_title_rows() -> void:
 		var pressing := not _ui_pending.is_empty() and str(_ui_pending.action) == str(button.action)
 		var highlight := maxf(focus,1.0 if pressing else 0.0)
 		var plate := _menu_card_points(rect)
-		draw_colored_polygon(plate,Color(MENU_RED,highlight*reveal*(0.90 if pressing else 0.65)))
-		draw_rect(Rect2(rect.position,Vector2(2,rect.size.y)),Color(MENU_RED,reveal*highlight))
-		draw_line(rect.position+Vector2(0,rect.size.y),rect.end,Color(UI_PAPER,0.14*reveal))
-		var inset := 19.0+13.0*highlight
-		var text_tint := Color(MENU_MUTED.lerp(UI_PAPER,0.45+0.55*highlight),reveal)
-		_title_text(rect.position+Vector2(inset,29),str(button.label),25,text_tint)
+		draw_colored_polygon(plate,Color(Color("130d0f"),reveal * 0.80))
+		draw_colored_polygon(plate,Color(TitleArt.RED,highlight * reveal * (0.82 if pressing else 0.57)))
+		draw_rect(Rect2(rect.position,Vector2(2,rect.size.y)),Color(TitleArt.RED,reveal * (0.28 + 0.72 * highlight)))
+		draw_line(rect.position+Vector2(0,rect.size.y),rect.end,Color(TitleArt.PAPER,0.15 * reveal))
+		var inset := 17.0 + 9.0 * highlight
+		var text_tint := Color(TitleArt.PAPER, reveal * (0.76 + 0.24 * highlight))
+		_text(rect.position+Vector2(inset,29),str(button.label),24,text_tint,rect.size.x - 56.0)
 		if highlight > 0.0:
 			var tip := rect.get_center()+Vector2(rect.size.x*0.5-22.0,0)
 			draw_polyline(PackedVector2Array([tip-Vector2(8,6),tip,tip-Vector2(8,-6)]),Color(UI_PAPER,reveal*highlight),1.6,true)
 
 
 func _title_row_reveal(index: int) -> float:
-	return 1.0-pow(1.0-clampf((_title_age-float(index)*0.055)/0.34,0.0,1.0),4.0)
+	var age := minf(_title_age, _title_return_rows_age)
+	return 1.0-pow(1.0-clampf((age-float(index)*0.055)/0.34,0.0,1.0),4.0)
+
+
+func replay_title_rows(delay_seconds: float) -> void:
+	if _title_entered and _is_title_home():
+		_title_return_rows_age = -delay_seconds
+		_ui_focus_amounts.fill(0.0)
 
 
 func _title_row_rect(button: Dictionary, index: int) -> Rect2:
@@ -856,32 +879,37 @@ func _navigation_hint() -> String:
 
 func _draw_title_gate() -> void:
 	if bool(_snapshot.get("menu_ready",false)):
-		_text_center(Vector2(640,581),"点击任意区域开始游戏",27,Color.WHITE)
+		var prompt := Rect2(447,612,386,46)
+		var pulse := 0.76 + 0.24 * sin(_animation_time * 3.0)
+		draw_colored_polygon(_menu_card_points(prompt), Color("151012"))
+		draw_rect(Rect2(prompt.position, Vector2(3, prompt.size.y)), Color(TitleArt.RED, pulse))
+		draw_line(Vector2(prompt.position.x, prompt.end.y), prompt.end, Color(TitleArt.RED, 0.51 * pulse))
+		_text_center(Vector2(640,642),"点击任意区域开始游戏",22,TitleArt.PAPER,350.0)
 		return
 	var completed := int(_snapshot.get("warm_completed", 0))
 	var total := int(_snapshot.get("warm_total", 0))
 	var fraction := clampf(float(completed) / float(maxi(total, 1)), 0.0, 1.0)
-	draw_rect(TITLE_GATE_TRACK,Color("353638"))
-	draw_rect(Rect2(TITLE_GATE_TRACK.position,Vector2(TITLE_GATE_TRACK.size.x*fraction,TITLE_GATE_TRACK.size.y)),MENU_RED)
-	_title_text(Vector2(TITLE_GATE_TRACK.position.x,558),"正在准备行程",26,UI_PAPER)
-	_text_right(Vector2(TITLE_GATE_TRACK.end.x,558),"%d%%"%mini(99,roundi(fraction*100.0)),21,MENU_MUTED)
+	draw_rect(TITLE_GATE_TRACK,Color("44363a"))
+	draw_rect(Rect2(TITLE_GATE_TRACK.position,Vector2(TITLE_GATE_TRACK.size.x*fraction,TITLE_GATE_TRACK.size.y)),TitleArt.RED)
+	_text(Vector2(TITLE_GATE_TRACK.position.x,633),"正在准备行程",23,TitleArt.PAPER,350.0)
+	_text_right(Vector2(TITLE_GATE_TRACK.end.x,633),"%d%%"%mini(99,roundi(fraction*100.0)),20,TitleArt.PAPER)
 
 
 func _draw_result_stats() -> void:
 	var panel := Rect2(722, 261, 470, 284)
 	draw_colored_polygon(_menu_card_points(panel), Color(UI_INK, 0.88))
 	draw_line(panel.position, panel.position + Vector2(44, 0), UI_ACCENT, 3.0)
-	_text(Vector2(750, 310), "本次得分", 17, MENU_MUTED)
+	_text(Vector2(750, 310), "本次得分", 20, MENU_MUTED, 214)
 	_text(Vector2(746, 381), "%06d" % int(_snapshot.get("score", 0)), 60, UI_PAPER)
 	draw_line(Vector2(750, 412), Vector2(1164, 412), Color(UI_PAPER, 0.20))
-	_text(Vector2(750, 450), "目标斩断", 16, MENU_MUTED)
-	_text(Vector2(968, 450), "行程时间", 16, MENU_MUTED)
+	_text(Vector2(750, 450), "目标斩断", 20, MENU_MUTED, 198)
+	_text(Vector2(968, 450), "行程时间", 20, MENU_MUTED, 196)
 	_text(Vector2(750, 503), "%02d" % int(_snapshot.get("kills", 0)), 36, UI_PAPER)
 	var time := int(_snapshot.get("run_time", _snapshot.get("time", 0)))
 	_text(Vector2(968, 503), "%02d:%02d" % [time / 60, time % 60], 36, UI_PAPER)
 	var earned := int(_snapshot.get("run_currency",0))
 	if earned > 0:
-		_text_right(Vector2(1164,310),Locale.text("+%d 资金")%earned,17,UI_PAPER)
+		_text_right(Vector2(1164,310),Locale.text("+%d 资金")%earned,20,UI_PAPER)
 
 
 func _draw_controls_page() -> void:
@@ -896,13 +924,13 @@ func _draw_controls_page() -> void:
 	]
 	for index in range(rows.size()):
 		var y := 216.0 + float(index) * 43.0
-		draw_rect(Rect2(88, y, 154, 32), Color(UI_PAPER, 0.09))
-		_text(Vector2(102, y + 22), rows[index][0], 16, UI_PAPER,129)
-		_text(Vector2(264, y + 22), rows[index][1], 18, MENU_MUTED)
+		draw_rect(Rect2(88, y, 248, 35), Color(UI_PAPER, 0.09))
+		_text(Vector2(102, y + 25), rows[index][0], 24, UI_PAPER, 222)
+		_text(Vector2(356, y + 25), rows[index][1], 24, UI_PAPER, 836)
 		if index < rows.size() - 1:
-			draw_line(Vector2(264, y + 36), Vector2(752, y + 36), Color(UI_PAPER, 0.11))
-	_text(Vector2(88, 551), "自动前进，无法换道。漏过地面敌人会受伤，天空敌机持续射击。", 16, UI_PAPER)
-	_text(Vector2(88, 578), "斩断关键连接即可击毁目标，残骸仍可再切。", 16, MENU_MUTED)
+			draw_line(Vector2(356, y + 37), Vector2(1180, y + 37), Color(UI_PAPER, 0.11))
+	_text(Vector2(88, 547), "自动前进，无法换道。漏过地面敌人会受伤，天空敌机持续射击。", 24, UI_PAPER, 1104)
+	_text(Vector2(88, 579), "斩断关键连接即可击毁目标，残骸仍可再切。", 24, MENU_MUTED, 856)
 
 
 func _setting(key: String, fallback: Variant) -> Variant:
@@ -911,23 +939,11 @@ func _setting(key: String, fallback: Variant) -> Variant:
 
 
 func _draw_settings_page() -> void:
-	var volume := _ui_volume_preview if _ui_slider_drag else clampf(float(_setting("volume", 1.0)), 0.0, 1.0)
-	var focused := _ui_focus == 0
-	var card := Rect2(88, 204, 588, 100)
-	draw_colored_polygon(_menu_card_points(card), Color(UI_PAPER, 0.11 if focused else 0.06))
-	if focused:
-		draw_rect(Rect2(card.position, Vector2(3, card.size.y)), UI_ACCENT)
-	_text(Vector2(108, 242), "主音量", 21, UI_PAPER)
-	_text_right(Vector2(656, 242), "%d%%" % roundi(volume * 100.0), 21, UI_PAPER)
-	var track := Rect2(MENU_VOLUME_RECT.position.x, MENU_VOLUME_RECT.get_center().y - 2, MENU_VOLUME_RECT.size.x, 4)
-	draw_rect(track, Color(UI_PAPER, 0.22))
-	draw_rect(Rect2(track.position, Vector2(track.size.x * volume, track.size.y)), UI_ACCENT)
-	draw_circle(track.position + Vector2(track.size.x * volume, 2), 7.0, UI_PAPER, true, -1.0, true)
-	_text(Vector2(88, 351), "画面", 17, MENU_MUTED)
-	_text(Vector2(728, 351), "语言", 17, MENU_MUTED)
+	_text(Vector2(88, 351), "画面", 20, UI_PAPER)
+	_text(Vector2(728, 351), "语言", 20, UI_PAPER)
 	if not bool(_setting("adaptive_slowdown",true)):
 		draw_rect(Rect2(88,619,3,20),Color(1.0,0.65,0.30))
-		_text(Vector2(103,634),"关闭后，长斩时更容易感到卡顿。",15,Color(1.0,0.73,0.43),565)
+		_text(Vector2(103,634),"关闭后，长斩时更容易感到卡顿。",20,Color(1.0,0.73,0.43),565)
 
 
 func _store_weapon() -> Dictionary:
@@ -946,26 +962,26 @@ func _store_finish(weapon: Dictionary) -> Dictionary:
 func _draw_store_page() -> void:
 	var weapon := _store_weapon()
 	var funds := int(_snapshot.get("currency",0))
-	_text(Vector2(90,224),"选择武器",15,MENU_MUTED)
-	_text_right(Vector2(1192,167),Locale.text("资金  %d") % funds,23,UI_PAPER)
+	_text(Vector2(90,224),"选择武器",20,UI_PAPER)
+	_text_right(Vector2(1192,167),Locale.text("资金  %d") % funds,24,UI_PAPER)
 	if weapon.is_empty(): return
 	var finish := _store_finish(weapon)
-	_text(Vector2(90,474),"外观",15,MENU_MUTED)
+	_text(Vector2(90,474),"外观",20,UI_PAPER)
 	var panel := Rect2(542,218,650,303)
 	var accent: Color = finish.get("color",MENU_RED)
 	draw_rect(panel,Color(UI_INK,0.92))
 	draw_line(panel.position,panel.position+Vector2(63,0),accent,3.0)
-	_title_text(Vector2(565,257),str(finish.name),30,UI_PAPER,606)
-	_text(Vector2(567,285),str(finish.description),16,MENU_MUTED,598)
+	_text(Vector2(565,254),str(finish.name),30,UI_PAPER,606)
+	_text(Vector2(567,285),str(finish.description),20,UI_PAPER,598)
 	var controls: Array = weapon.get("touch_controls" if bool(_snapshot.get("touch_mode",false)) else "controls",[])
 	for index in controls.size():
-		_text(Vector2(568,472+float(index)*23.0),str(controls[index]),16,UI_PAPER,599)
+		_text(Vector2(568,472+float(index)*25.0),str(controls[index]),20,UI_PAPER,599)
 	_draw_store_preview(accent,str(finish.skin_id))
 	var message := str(_snapshot.get("shop_message","")) if _ui_last_action in ["shop_weapon","shop_skin"] else ""
 	if message.is_empty() and str(finish.id) != str(weapon.id) and not bool(weapon.owned):
 		message = "购买武器后可装备此外观"
 	if not message.is_empty():
-		_text(Vector2(545,618),message,16,UI_PAPER)
+		_text(Vector2(545,618),message,20,UI_PAPER,406)
 
 
 func _draw_store_preview(accent: Color, skin: String) -> void:
@@ -993,6 +1009,13 @@ func _ui_button(action: StringName, label: String, subtitle: String, rect: Rect2
 	return {"id":str(action),"action":str(action),"label":Locale.text(label),"subtitle":Locale.text(subtitle),"rect":rect,"value":value,"kind":kind,"enabled":true}
 
 
+func _ui_slider(action: StringName, label: String, rect: Rect2, bounds: Vector2) -> Dictionary:
+	var value := clampf(float(_setting(str(action),1.0)),bounds.x,bounds.y)
+	var button := _ui_button(action,label,"",rect,value,"slider")
+	button.bounds = bounds
+	return button
+
+
 func _ui_buttons() -> Array[Dictionary]:
 	var buttons: Array[Dictionary] = []
 	var state := str(_snapshot.get("state","menu"))
@@ -1000,9 +1023,12 @@ func _ui_buttons() -> Array[Dictionary]:
 	if _ui_page == "controls":
 		buttons.append(_ui_button(&"back", "返回", "", Rect2(968, 579, 224, 54)))
 	elif _ui_page == "settings":
-		buttons.append(_ui_button(&"volume", "主音量", "", MENU_VOLUME_RECT, float(_setting("volume", 1.0)), "slider"))
+		buttons.append(_ui_slider(&"volume", "主音量", MENU_VOLUME_RECT, Vector2(0.0,1.0)))
+		buttons.append(_ui_slider(&"slash_drag_sensitivity", "斩击模式拖动灵敏度", MENU_SLASH_DRAG_RECT, SLASH_DRAG_RANGE))
 		var toggles := [[&"fullscreen","全屏",true], [&"vsync","垂直同步",true], [&"msaa","4× 抗锯齿",true],
 			[&"cut_popups","长斩透视跳字",true], [&"adaptive_slowdown","长斩自适应慢放",true]]
+		if OS.has_feature("web"):
+			toggles = toggles.slice(2)
 		for index in range(toggles.size()):
 			var toggle: Array = toggles[index]
 			var enabled := bool(_setting(str(toggle[0]),toggle[2]))
@@ -1010,12 +1036,14 @@ func _ui_buttons() -> Array[Dictionary]:
 		var language := str(_setting("language",Locale.DEFAULT))
 		for index in Locale.LANGUAGES.size():
 			var code: String = Locale.LANGUAGES[index]
-			var position := Vector2(728.0+float(index%2)*235.0,369.0+floorf(float(index)/2.0)*64.0)
-			var option := _ui_button(&"language",Locale.NAMES[index],"",Rect2(position,Vector2(224,54)),code,"language")
+			var position := Vector2(728.0+float(index%2)*235.0,369.0+floorf(float(index)/2.0)*51.0)
+			var option := _ui_button(&"language",Locale.NAMES[index],"",Rect2(position,Vector2(224,42)),code,"language")
 			option.id = "language_"+code
 			option.current = language == code
 			buttons.append(option)
-		buttons.append(_ui_button(&"back", "返回", "", Rect2(968, 579, 224, 54)))
+		var low_performance := bool(_setting("low_performance_mode",LOW_PERFORMANCE_MODE_DEFAULT))
+		buttons.append(_ui_button(&"low_performance_mode", "低性能模式", "开启" if low_performance else "关闭", MENU_LOW_PERFORMANCE_RECT, not low_performance, "performance_toggle"))
+		buttons.append(_ui_button(&"back", "返回", "", Rect2(968, 120, 224, 54)))
 	elif _ui_page == "quit_confirm":
 		buttons.append(_ui_button(&"quit", "确认退出", "", Rect2(88, 292, 414, 58)))
 		buttons.append(_ui_button(&"back", "取消", "", Rect2(88, 364, 414, 52)))
@@ -1074,11 +1102,15 @@ func _draw_ui_buttons() -> void:
 		var button: Dictionary = buttons[index]
 		var kind := str(button.kind)
 		if kind == "slider":
+			_draw_menu_slider(button,index == _ui_focus)
 			continue
 		var rect: Rect2 = button.rect
 		var selected := index == _ui_focus
 		var previewed := (kind == "weapon" and str(button.value) == _store_family) or (kind == "shop_skin" and str(button.value) == _store_skin)
 		var pressing: bool = not _ui_pending.is_empty() and str(_ui_pending.action) == str(button.action) and _ui_pending.get("value") == button.get("value")
+		if kind == "performance_toggle":
+			_draw_low_performance_setting(button, selected, pressing)
+			continue
 		var primary := kind == "primary"
 		var filled := primary and selected
 		var label_color := UI_INK if filled else UI_PAPER
@@ -1095,20 +1127,20 @@ func _draw_ui_buttons() -> void:
 			var border := Color(UI_ACCENT, 0.68) if primary else Color(UI_PAPER, 0.15)
 			draw_line(Vector2(rect.position.x, rect.end.y), rect.end, border)
 		if kind == "shop_skin":
-			_text_center(rect.get_center()+Vector2(0,-3 if not str(button.subtitle).is_empty() else 6),str(button.label),17,label_color,88)
+			_text_center(rect.get_center()+Vector2(0,-3 if not str(button.subtitle).is_empty() else 6),str(button.label),20,label_color,88)
 			if not str(button.subtitle).is_empty():
-				_text_center(rect.get_center()+Vector2(0,17),str(button.subtitle),12,MENU_MUTED)
+				_text_center(rect.get_center()+Vector2(0,20),str(button.subtitle),18,UI_PAPER,88)
 			continue
 		var label_at := rect.position + Vector2(20, rect.size.y * 0.5 + 8)
 		if kind == "language":
 			var language_font := Locale.ui_font(str(button.value))
-			draw_string(language_font,label_at,str(button.label),HORIZONTAL_ALIGNMENT_LEFT,-1,20,label_color)
+			_draw_menu_text(language_font,label_at,str(button.label),24,label_color,rect.size.x-64.0,HORIZONTAL_ALIGNMENT_LEFT)
 		else:
-			_text(label_at,str(button.label),24 if primary else 20,label_color,rect.size.x-(150.0 if kind in ["weapon","toggle"] else 62.0))
+			_text(label_at,str(button.label),24,label_color,rect.size.x-(150.0 if kind in ["weapon","toggle"] else 62.0))
 		if kind == "toggle":
 			_draw_menu_toggle(rect, not bool(button.value), str(button.subtitle))
 		elif kind == "weapon":
-			_text_right(Vector2(rect.end.x-20.0,rect.get_center().y+6.0),str(button.subtitle),17,UI_PAPER if selected else MENU_MUTED)
+			_text_right(Vector2(rect.end.x-20.0,rect.get_center().y+8.0),str(button.subtitle),20,UI_PAPER if selected else MENU_MUTED)
 		elif kind == "language":
 			var marker := Vector2(rect.end.x-27.0,rect.get_center().y)
 			draw_circle(marker,5.0,UI_ACCENT if bool(button.current) else Color(MENU_MUTED,0.35))
@@ -1119,13 +1151,48 @@ func _draw_ui_buttons() -> void:
 			draw_polyline(PackedVector2Array([arrow + Vector2(-4 * direction, -6), arrow + Vector2(3 * direction, 0), arrow + Vector2(-4 * direction, 6)]), arrow_color, 2.0, true)
 
 
+func _draw_low_performance_setting(button: Dictionary, focused: bool, pressing: bool) -> void:
+	var rect: Rect2 = button.rect
+	var enabled := not bool(button.value)
+	var notice := Color("ffb778")
+	var fill := Color(notice, 0.18 if focused else 0.10)
+	if pressing:
+		fill = Color(notice, 0.32)
+	draw_colored_polygon(_menu_card_points(rect), fill)
+	draw_rect(Rect2(rect.position, Vector2(4, rect.size.y)), notice)
+	var header := Rect2(rect.position, Vector2(rect.size.x,40))
+	var text_width := rect.size.x - 40.0
+	_text(rect.position + Vector2(20,28),str(button.label),24,notice,rect.size.x - 154.0)
+	_draw_menu_toggle(header,enabled,str(button.subtitle))
+	_text(rect.position + Vector2(20,53),"斩击大型敌人卡顿时可开启。",20,UI_PAPER,text_width)
+	_text(rect.position + Vector2(20,79),"敌人模型简化，体素更难切断。",20,UI_PAPER,text_width)
+	_text(rect.position + Vector2(20,105),"下局生效。",18,notice,text_width)
+
+
+func _draw_menu_slider(button: Dictionary, focused: bool) -> void:
+	var rect: Rect2 = button.rect
+	var bounds: Vector2 = button.bounds
+	var value := _ui_slider_preview if _ui_slider_drag.get("action", "") == button.action else float(button.value)
+	var card := Rect2(rect.position - Vector2(20,51),rect.size + Vector2(40,60))
+	draw_colored_polygon(_menu_card_points(card),Color(UI_PAPER,0.11 if focused else 0.06))
+	if focused:
+		draw_rect(Rect2(card.position,Vector2(3,card.size.y)),UI_ACCENT)
+	_text(rect.position - Vector2(0,13),str(button.label),24,UI_PAPER,rect.size.x - 96.0)
+	_text_right(Vector2(rect.end.x,rect.position.y - 13),"%d%%" % roundi(value * 100.0),24,UI_PAPER)
+	var track := Rect2(rect.position.x,rect.get_center().y - 2,rect.size.x,4)
+	var fill_width := track.size.x * inverse_lerp(bounds.x,bounds.y,value)
+	draw_rect(track,Color(UI_PAPER,0.22))
+	draw_rect(Rect2(track.position,Vector2(fill_width,track.size.y)),UI_ACCENT)
+	draw_circle(track.position + Vector2(fill_width,2),7.0,UI_PAPER,true,-1.0,true)
+
+
 func _draw_menu_toggle(rect: Rect2, enabled: bool, label: String) -> void:
 	var center := Vector2(rect.end.x - 42, rect.get_center().y)
 	var rail := Rect2(center - Vector2(20, 9), Vector2(40, 18))
 	draw_rect(rail, Color(UI_ACCENT, 0.30) if enabled else Color(UI_PAPER, 0.13))
 	var thumb_x := rail.end.x - 15 if enabled else rail.position.x + 3
 	draw_rect(Rect2(thumb_x, rail.position.y + 3, 12, 12), UI_ACCENT if enabled else MENU_MUTED)
-	_text_right(Vector2(rail.position.x - 12, center.y + 6), label, 16, UI_PAPER if enabled else MENU_MUTED)
+	_text_right(Vector2(rail.position.x - 12, center.y + 8), label, 20, UI_PAPER if enabled else MENU_MUTED)
 
 
 func _panel(rectangle: Rect2, alpha: float) -> void:
@@ -1146,16 +1213,17 @@ func _hilt_clearance(rectangle: Rect2) -> float:
 
 func _text(at: Vector2, value: String, font_size: int, color: Color, max_width: float = 0.0) -> void:
 	var label := Locale.text(value)
+	if _menu_text_scale > 0.0:
+		_draw_menu_text(_font,at,label,font_size,color,max_width,HORIZONTAL_ALIGNMENT_LEFT)
+		return
 	draw_string(_font, at, label, HORIZONTAL_ALIGNMENT_LEFT, -1.0, _fit_font(_font,label,font_size,max_width), color)
-
-
-func _title_text(at: Vector2, value: String, font_size: int, color: Color, max_width: float = 0.0) -> void:
-	var label := Locale.text(value)
-	draw_string(_title_font,at,label,HORIZONTAL_ALIGNMENT_LEFT,-1.0,_fit_font(_title_font,label,font_size,max_width),color)
 
 
 func _text_center(at: Vector2, value: String, font_size: int, color: Color, max_width: float = 0.0) -> void:
 	var label := Locale.text(value)
+	if _menu_text_scale > 0.0:
+		_draw_menu_text(_font,at,label,font_size,color,max_width,HORIZONTAL_ALIGNMENT_CENTER)
+		return
 	font_size = _fit_font(_font,label,font_size,max_width)
 	var width := _font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x
 	draw_string(_font,at-Vector2(width*0.5,0),label,HORIZONTAL_ALIGNMENT_LEFT,-1.0,font_size,color)
@@ -1163,8 +1231,31 @@ func _text_center(at: Vector2, value: String, font_size: int, color: Color, max_
 
 func _text_right(at: Vector2, value: String, font_size: int, color: Color) -> void:
 	var label := Locale.text(value)
+	if _menu_text_scale > 0.0:
+		_draw_menu_text(_font,at,label,font_size,color,0.0,HORIZONTAL_ALIGNMENT_RIGHT)
+		return
 	var width := _font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x
 	draw_string(_font,at-Vector2(width,0),label,HORIZONTAL_ALIGNMENT_LEFT,-1.0,font_size,color)
+
+
+func _draw_menu_text(font: Font, at: Vector2, label: String, font_size: int, color: Color, max_width: float, alignment: HorizontalAlignment) -> void:
+	# Rasterize the menu letters at output resolution, then place them on whole pixels.
+	var scaled_size := float(font_size) * _menu_text_scale
+	var grid_steps := roundi(scaled_size / MENU_FONT_GRID)
+	var pixel_size := grid_steps * MENU_FONT_GRID if grid_steps > 0 else maxi(1, roundi(scaled_size))
+	var pixel_limit := max_width * _menu_text_to_pixels.x.length()
+	var width := font.get_string_size(label,HORIZONTAL_ALIGNMENT_LEFT,-1.0,pixel_size).x
+	while pixel_limit > 0.0 and width > pixel_limit and pixel_size > 1:
+		pixel_size -= 1
+		width = font.get_string_size(label,HORIZONTAL_ALIGNMENT_LEFT,-1.0,pixel_size).x
+	var point := _menu_text_to_pixels * at
+	if alignment == HORIZONTAL_ALIGNMENT_CENTER:
+		point.x -= width * 0.5
+	elif alignment == HORIZONTAL_ALIGNMENT_RIGHT:
+		point.x -= width
+	draw_set_transform_matrix(_menu_text_to_local)
+	draw_string(font,point.round(),label,HORIZONTAL_ALIGNMENT_LEFT,-1.0,pixel_size,color)
+	draw_set_transform_matrix(_number_transform)
 
 
 func _fit_font(font: Font, label: String, size_hint: int, max_width: float) -> int:
@@ -1187,9 +1278,10 @@ func _draw_number(at: Vector2, value: String, font_size: int, tint: Color, right
 
 
 func cancel_menu_gesture() -> void:
+	_ui_hover = -1
 	_ui_press_button = -1
 	_ui_touch_index = -1
-	_ui_slider_drag = false
+	_ui_slider_drag.clear()
 	_ui_pending.clear()
 
 
@@ -1222,9 +1314,12 @@ func _button_at(point: Vector2, buttons: Array[Dictionary]) -> int:
 	return -1
 
 
-func _set_menu_volume(point: Vector2) -> void:
-	_ui_volume_preview = clampf((point.x-MENU_VOLUME_RECT.position.x)/MENU_VOLUME_RECT.size.x,0.0,1.0)
-	ui_action.emit(&"volume",_ui_volume_preview)
+func _set_menu_slider(point: Vector2) -> void:
+	var rect: Rect2 = _ui_slider_drag.rect
+	var bounds: Vector2 = _ui_slider_drag.bounds
+	var fraction := clampf((point.x - rect.position.x) / rect.size.x,0.0,1.0)
+	_ui_slider_preview = lerpf(bounds.x,bounds.y,fraction)
+	ui_action.emit(StringName(_ui_slider_drag.action),_ui_slider_preview)
 
 
 func handle_menu_input(event: InputEvent) -> bool:
@@ -1256,6 +1351,10 @@ func handle_menu_input(event: InputEvent) -> bool:
 	elif event is InputEventScreenDrag and event.index == _ui_touch_index:
 		_move_menu_pointer(_ui_point(event.position),buttons,false)
 	return true
+
+
+func has_entered_title() -> bool:
+	return _title_entered
 
 
 func _handle_title_gate(event: InputEvent) -> void:
@@ -1294,8 +1393,9 @@ func _handle_menu_key(event: InputEventKey, state: String, buttons: Array[Dictio
 		return
 	var button: Dictionary = buttons[clampi(_ui_focus,0,buttons.size()-1)]
 	if key in [KEY_LEFT,KEY_RIGHT] and str(button.kind) == "slider":
-		var value := clampf(float(_setting("volume",1.0))+(0.05 if key == KEY_RIGHT else -0.05),0,1)
-		ui_action.emit(&"volume",value)
+		var bounds: Vector2 = button.bounds
+		var value := clampf(float(button.value) + (0.05 if key == KEY_RIGHT else -0.05),bounds.x,bounds.y)
+		ui_action.emit(StringName(button.action),value)
 	elif not event.echo and key in [KEY_ENTER,KEY_KP_ENTER,KEY_SPACE] and str(button.kind) != "slider":
 		if not _is_title_home() or _title_row_reveal(_ui_focus) >= 0.70:
 			_queue_ui_action(button,"key")
@@ -1309,11 +1409,14 @@ func _focus_menu_button(index: int) -> void:
 
 func _move_menu_pointer(point: Vector2, buttons: Array[Dictionary], hover: bool) -> void:
 	_ui_pointer = point
-	if _ui_slider_drag:
-		_set_menu_volume(point)
+	if not _ui_slider_drag.is_empty():
+		_set_menu_slider(point)
 	elif hover and _ui_press_button < 0 and _ui_pending.is_empty():
 		var index := _button_at(point,buttons)
-		if index >= 0: _focus_menu_button(index)
+		if index >= 0 and index != _ui_hover:
+			_ui_focus = index
+			ui_feedback.emit(&"focus")
+		_ui_hover = index
 
 
 func _press_menu_pointer(point: Vector2, buttons: Array[Dictionary]) -> void:
@@ -1323,17 +1426,17 @@ func _press_menu_pointer(point: Vector2, buttons: Array[Dictionary]) -> void:
 	if _ui_press_button < 0: return
 	_focus_menu_button(_ui_press_button)
 	if str(buttons[_ui_press_button].kind) == "slider":
-		_ui_slider_drag = true
-		_set_menu_volume(point)
+		_ui_slider_drag = buttons[_ui_press_button]
+		_set_menu_slider(point)
 
 
 func _release_menu_pointer(point: Vector2, buttons: Array[Dictionary], activation_kind: String) -> void:
 	_ui_pointer = point
 	var pressed := _ui_press_button
 	_ui_press_button = -1
-	if _ui_slider_drag:
-		_ui_slider_drag = false
-		_set_menu_volume(point)
+	if not _ui_slider_drag.is_empty():
+		_set_menu_slider(point)
+		_ui_slider_drag.clear()
 	elif pressed >= 0 and pressed == _button_at(point,buttons):
 		_queue_ui_action(buttons[pressed],activation_kind)
 
@@ -1344,6 +1447,10 @@ func _queue_ui_action(button: Dictionary, activation_kind: String) -> void:
 	_ui_action_count += 1
 	_ui_last_action = action
 	_ui_last_activation_kind = activation_kind
+	if OS.has_feature("web") and action in ["start","tutorial","restart","shop_trial","resume"]:
+		ui_feedback.emit(&"click")
+		_dispatch_ui_action(StringName(action),button.get("value"))
+		return
 	_ui_pending = {"action":action,"value":button.get("value"),"age":0.0}
 	ui_feedback.emit(&"back" if action == "back" else &"click")
 
@@ -1393,4 +1500,4 @@ func _dispatch_ui_action(action: StringName, value: Variant) -> void:
 
 
 func get_ui_debug_state() -> Dictionary:
-	return {"page":_ui_page,"state":str(_snapshot.get("state","menu")),"reference_size":REFERENCE_SIZE,"buttons":_ui_buttons(),"pointer_down":menu_pointer_down(),"action_count":_ui_action_count,"last_action":_ui_last_action,"last_activation_kind":_ui_last_activation_kind,"pending_action":_ui_pending.get("action",""),"pending_age":_ui_pending.get("age",-1.0),"activation_delay":MENU_ACTION_DELAY,"focus":_ui_focus,"pointer":_ui_pointer,"volume_slider_rect":MENU_VOLUME_RECT,"slider_dragging":_ui_slider_drag,"menu_ready":bool(_snapshot.get("menu_ready",false)),"title_entered":_title_entered,"title_age":_title_age}
+	return {"page":_ui_page,"state":str(_snapshot.get("state","menu")),"reference_size":REFERENCE_SIZE,"buttons":_ui_buttons(),"pointer_down":menu_pointer_down(),"action_count":_ui_action_count,"last_action":_ui_last_action,"last_activation_kind":_ui_last_activation_kind,"pending_action":_ui_pending.get("action",""),"pending_age":_ui_pending.get("age",-1.0),"activation_delay":MENU_ACTION_DELAY,"focus":_ui_focus,"pointer":_ui_pointer,"volume_slider_rect":MENU_VOLUME_RECT,"slash_drag_slider_rect":MENU_SLASH_DRAG_RECT,"slider_dragging":not _ui_slider_drag.is_empty(),"menu_ready":bool(_snapshot.get("menu_ready",false)),"title_entered":_title_entered,"title_age":_title_age}

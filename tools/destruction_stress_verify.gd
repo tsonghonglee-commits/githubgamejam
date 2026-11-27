@@ -36,9 +36,9 @@ func _commit_material_cut(indices: PackedInt32Array, stroke: Vector2, camera_nod
 	var result: Dictionary = super._commit_material_cut(indices,stroke,camera_node,cut_started)
 	_record("commit",started)
 	return result
-func _cut_body(camera_node: Camera3D, points: PackedVector2Array, power: float, frames: Array = []) -> Dictionary:
+func _cut_body(camera_node: Camera3D, points: PackedVector2Array, power: float, frames: Array = []{cut_parameters}) -> Dictionary:
 	var started := Time.get_ticks_usec()
-	var result: Dictionary = super._cut_body(camera_node,points,power,frames)
+	var result: Dictionary = super._cut_body(camera_node,points,power,frames{cut_arguments})
 	_record("cut_body",started)
 	return result
 '''
@@ -338,7 +338,18 @@ func _bounds_delta(a: Variant,b: Variant) -> int:
 
 func _run() -> void:
 	profile_script = GDScript.new()
-	profile_script.source_code = PROFILE_SOURCE
+	var cut_parameters := ""
+	var cut_arguments := ""
+	for method: Dictionary in load("res://scripts/voxel_enemy.gd").get_script_method_list():
+		if method.name != &"_cut_body": continue
+		if method.args.size() >= 5:
+			cut_parameters += ", break_compact_armor: bool = false"
+			cut_arguments += ", break_compact_armor"
+		if method.args.size() >= 6:
+			cut_parameters += ", skip_segment: int = -1"
+			cut_arguments += ", skip_segment"
+		break
+	profile_script.source_code = PROFILE_SOURCE.format({"cut_parameters": cut_parameters, "cut_arguments": cut_arguments})
 	var error := profile_script.reload()
 	if error!=OK:
 		push_error("Production method profiling subclass failed to compile")

@@ -2,11 +2,13 @@ class_name KatanaView
 extends Node3D
 
 signal animation_event(event: StringName, intensity: float)
+signal held_blade_motion(viewport_heights: float)
 
 const GRIP_POINT := Vector3(0.0, -0.11, 0.0)
 const EDGE_BASE := Vector3(0.0, 0.025, 0.0)
 const EDGE_TIP := Vector3(0.0, 0.86, 0.0)
 const ACTIVE_CUT_POINT := Vector3(0.0, 0.52, 0.0)
+const DUAL_HELD_HALF_TURN := Transform3D(Basis(Vector3.LEFT, Vector3.DOWN, Vector3.BACK), Vector3.ZERO)
 const HELD_DEPTH := 1.22
 const DEFAULT_BLADE_AXIS := Vector2(0.38, -0.925)
 const AXIS_RESPONSE_DISTANCE := 52.0
@@ -105,6 +107,32 @@ const LIGHT_SLASHES: Array[Dictionary] = [
 		"arcs": [Vector3(0.15, 0.12, -0.11), Vector3(0.31, 0.27, 0.01), Vector3(-0.10, 0.08, 0.10)],
 		"wrists": [Vector3(0.18, -0.22, -0.58), Vector3(0.44, -0.42, -1.48), Vector3(-0.16, 0.22, -2.42)],
 		"ready": Vector3(-0.26, -0.31, -1.08), "ready_angles": Vector3(-0.18, 0.26, 1.16), "elbow": Vector3(-0.14, -0.24, -0.28),
+	},
+]
+const LONG_LIGHT_SLASHES: Array[Dictionary] = [
+	{
+		"id": 0, "name": "长横斩", "swing": Vector2(256, 22), "duration": 0.41,
+		"lean": Vector2(0.22, -0.19), "depth": 1.23, "times": Vector3(0.048, 0.130, 0.266),
+		"grips": [Vector3(0.70, 0.58, 1.17), Vector3(0.93, 0.60, 1.12), Vector3(0.79, 0.69, 1.21), Vector3(0.76, 0.71, 1.24)],
+		"angles": [Vector3(0.20, -0.10, -1.14), Vector3(0.30, -0.20, -0.74), Vector3(0.24, -0.27, -0.53), Vector3(0.16, -0.18, -0.56)],
+	},
+	{
+		"id": 1, "name": "回身落斩", "swing": Vector2(-179, 194), "duration": 0.44,
+		"lean": Vector2(0.29, 0.21), "depth": 1.31, "times": Vector3(0.052, 0.142, 0.286),
+		"grips": [Vector3(0.34, 0.71, 1.15), Vector3(0.12, 0.88, 1.14), Vector3(0.17, 0.78, 1.25), Vector3(0.21, 0.76, 1.29)],
+		"angles": [Vector3(0.06, 0.30, 2.17), Vector3(-0.23, 0.14, 2.79), Vector3(-0.29, 0.19, 2.99), Vector3(-0.21, 0.18, 3.07)],
+	},
+	{
+		"id": 2, "name": "逆势上挑", "swing": Vector2(76, -246), "duration": 0.42,
+		"lean": Vector2(-0.24, -0.13), "depth": 1.39, "times": Vector3(0.051, 0.136, 0.276),
+		"grips": [Vector3(0.54, 0.44, 1.22), Vector3(0.64, 0.20, 1.15), Vector3(0.71, 0.36, 1.23), Vector3(0.72, 0.44, 1.28)],
+		"angles": [Vector3(-0.26, -0.11, -0.64), Vector3(-0.48, -0.17, -0.88), Vector3(-0.24, -0.24, -1.27), Vector3(-0.13, -0.17, -1.34)],
+	},
+	{
+		"id": 3, "name": "收锋回切", "swing": Vector2(-254, -52), "duration": 0.45,
+		"lean": Vector2(-0.15, 0.23), "depth": 1.25, "times": Vector3(0.049, 0.154, 0.303),
+		"grips": [Vector3(0.27, 0.57, 1.16), Vector3(0.08, 0.53, 1.12), Vector3(0.19, 0.61, 1.25), Vector3(0.22, 0.65, 1.31)],
+		"angles": [Vector3(-0.12, 0.18, 1.25), Vector3(-0.21, 0.37, 0.78), Vector3(0.08, 0.20, 0.53), Vector3(0.16, 0.12, 0.69)],
 	},
 ]
 
@@ -409,21 +437,22 @@ func _update_blade_cut_marker() -> void:
 	var paired := _weapon_family == "dual"
 	var index := (1 if _weapon_hand < 0 else 2) if paired else 0
 	var supported := _weapon_family in ["factory","dual","long"]
-	for slot in _blade_cut_markers.size():
-		_blade_cut_markers[slot].visible = supported and cutting and slot == index
-	if not supported or not cutting: return
-	var marker := _blade_cut_markers[index]
-	marker.position = _blade_contact()
-	var anchor := marker.global_position
-	var depth := maxf(0.35,-_camera.to_local(anchor).z)
-	var pixel_height := 2.0*depth*tan(deg_to_rad(_camera.fov*0.5))/720.0
+	var dual_held := has_dual_held_blades()
 	var energetic := _weapon_skin in ["plasma","maul"]
 	var flare := maxf(clampf(_motion_energy,0.0,1.0)*0.10,clampf(_contact_energy,0.0,1.0)*0.21)
-	var radius := (58.0 if energetic else 48.0)*pixel_height*(1.0+flare)
-	marker.global_basis = _camera.global_basis.scaled_local(Vector3(radius,radius,1.0))
-	var material := marker.material_override as ShaderMaterial
-	material.set_shader_parameter("blade_tint",_active_blade_tint().lerp(Color.WHITE,0.24))
-	material.set_shader_parameter("intensity",(1.21 if energetic else 1.05)+flare*0.6)
+	for slot in _blade_cut_markers.size():
+		var marker := _blade_cut_markers[slot]
+		marker.visible = supported and cutting and (slot == index or (dual_held and slot > 0))
+		if not marker.visible: continue
+		marker.position = _blade_contact()
+		var depth := maxf(0.35,-_camera.to_local(marker.global_position).z)
+		var pixel_height := 2.0*depth*tan(deg_to_rad(_camera.fov*0.5))/720.0
+		var radius := (58.0 if energetic else 48.0)*pixel_height*(1.0+flare)
+		marker.global_basis = _camera.global_basis.scaled_local(Vector3(radius,radius,1.0))
+		var material := marker.material_override as ShaderMaterial
+		var tint := _blade_fx_secondary if _weapon_skin == "plasma" and slot == 2 else _blade_fx_primary
+		material.set_shader_parameter("blade_tint",tint.lerp(Color.WHITE,0.24))
+		material.set_shader_parameter("intensity",(1.21 if energetic else 1.05)+flare*0.6)
 
 
 func set_weapon_charge(charge: float, aim: Vector2) -> void:
@@ -529,10 +558,9 @@ func _build_katana_variants() -> void:
 	var red := _material(Color("ae382b"),0.53,0.41)
 	var gold := _material(Color("d6a755"),0.65,0.34)
 	var ivory := _material(Color("dedac4"),0.18,0.52)
-	var cyan := _material(Color("4ccedb"),0.33,0.28,true)
 	var violet := _material(Color("7977cc"),0.42,0.34,true)
 	var jade := _material(Color("507f7b"),0.52,0.34)
-	_build_factory_variants(black,silver,red,gold,ivory,cyan)
+	_build_factory_variants()
 	_long_blade = _variant_root(_drawn,"LongKatana")
 	_long_sheath = _variant_root(_scabbard,"LongKatanaSheath")
 	_yamato_blade = _variant_root(_drawn,"RiftKatana")
@@ -569,47 +597,173 @@ func _build_katana_variants() -> void:
 	_build_double_energy_grip(black,silver,red)
 
 
-func _build_factory_variants(black: StandardMaterial3D, silver: StandardMaterial3D, red: StandardMaterial3D, gold: StandardMaterial3D, ivory: StandardMaterial3D, cyan: StandardMaterial3D) -> void:
-	_vermilion_blade = _variant_root(_drawn,"VermilionForgeBlade")
-	_vermilion_sheath = _variant_root(_scabbard,"VermilionForgeSheath")
-	_frost_blade = _variant_root(_drawn,"FrostSpineBlade")
-	_frost_sheath = _variant_root(_scabbard,"FrostCeramicSheath")
-	var forge := _material(Color("593330"),0.63,0.38)
-	var ceramic := _material(Color("cbdce4"),0.38,0.31)
-	var blue := _material(Color("4a7199"),0.58,0.29)
-	var red_profile: Array[Vector3] = [Vector3(-0.023,0.040,0.025),Vector3(-0.023,0.048,0.21),Vector3(-0.019,0.046,0.54),Vector3(-0.013,0.037,0.68),Vector3(-0.009,0.021,0.75),Vector3(0,0.0004,0.86)]
-	var cold_profile: Array[Vector3] = [Vector3(-0.013,0.031,0.025),Vector3(-0.015,0.040,0.11),Vector3(-0.017,0.041,0.37),Vector3(-0.012,0.040,0.64),Vector3(-0.008,0.036,0.76),Vector3(0,0.0004,0.86)]
-	_blade_insert(_vermilion_blade,red_profile,forge,gold,black)
-	_blade_insert(_frost_blade,cold_profile,blue,ceramic,silver)
-	_box(_vermilion_blade,Vector3(0.040,0.215,0.040),Vector3(0,-0.102,0),black)
-	_box(_frost_blade,Vector3(0.038,0.212,0.038),Vector3(0,-0.103,0),black)
-	_box(_vermilion_blade,Vector3(0.111,0.020,0.073),Vector3(0,-0.004,0),gold)
-	_box(_frost_blade,Vector3(0.063,0.026,0.059),Vector3(0,-0.009,0),ceramic)
-	for side in [-1.0,1.0]:
-		_box(_vermilion_blade,Vector3(0.030,0.071,0.022),Vector3(side*0.053,0.019,0),red).rotation.z = side*0.51
-		_box(_frost_blade,Vector3(0.022,0.068,0.052),Vector3(side*0.046,0.010,0),silver).rotation.z = side*0.24
-		_box(_frost_blade,Vector3(0.012,0.147,0.008),Vector3(side*0.020,-0.116,0.021),ceramic)
-	_box(_vermilion_blade,Vector3(0.047,0.022,0.044),Vector3(0,-0.215,0),gold)
-	_box(_frost_blade,Vector3(0.048,0.021,0.047),Vector3(0,-0.219,0),silver)
-	for index in range(7):
-		_box(_vermilion_blade,Vector3(0.034,0.010,0.004),Vector3(0,-0.034-float(index)*0.025,0.022),gold if index%3 == 0 else red).rotation.z = -0.52
-	for at in [0.16,0.24,0.32,0.40,0.59,0.66]:
-		_box(_frost_blade,Vector3(0.007,0.047,0.003),Vector3(0.024,at,0.0067),cyan).rotation.z = -0.16
-	_box(_vermilion_sheath,Vector3(0.087,0.88,0.055),Vector3(0,-0.455,-0.011),red)
-	_box(_vermilion_sheath,Vector3(0.065,0.72,0.018),Vector3(0,-0.473,0.014),black)
-	_box(_vermilion_sheath,Vector3(0.105,0.042,0.059),Vector3(0,-0.027,0),gold)
-	_box(_vermilion_sheath,Vector3(0.095,0.038,0.064),Vector3(0,-0.881,0),gold)
-	_box(_frost_sheath,Vector3(0.075,0.884,0.060),Vector3(0,-0.458,-0.013),black)
-	_box(_frost_sheath,Vector3(0.031,0.73,0.014),Vector3(0,-0.48,0.016),blue)
-	_box(_frost_sheath,Vector3(0.091,0.042,0.050),Vector3(0,-0.030,0),silver)
-	_box(_frost_sheath,Vector3(0.077,0.037,0.057),Vector3(0,-0.87,0),silver)
-	for index in range(6):
-		var at := -0.157-float(index)*0.127
-		_box(_frost_sheath,Vector3(0.088,0.086,0.021),Vector3(0,at,0.016),ceramic).rotation.z = 0.27 if index%2 == 0 else -0.27
-		_box(_frost_sheath,Vector3(0.005,0.055,0.005),Vector3(-0.031,at,0.030),cyan)
-		for side in [-1.0,1.0]:
-			_box(_vermilion_sheath,Vector3(0.034,0.059,0.013),Vector3(side*0.020,at,0.029),gold if index%2 == 0 else red).rotation.z = side*0.35
-		_box(_vermilion_sheath,Vector3(0.009,0.028,0.009),Vector3(0,at-0.012,0.037),ivory)
+func _build_factory_variants() -> void:
+	# Keep the saved skin IDs while replacing the visible variants in place.
+	_vermilion_blade = _variant_root(_drawn,"FrostSilverBlade")
+	_vermilion_sheath = _variant_root(_scabbard,"FrostSilverSheath")
+	_frost_blade = _variant_root(_drawn,"GildedCrownBlade")
+	_frost_sheath = _variant_root(_scabbard,"GildedCrownSheath")
+	_build_frost_silver()
+	_build_gilded_crown()
+
+
+func _build_frost_silver() -> void:
+	var blade := _vermilion_blade
+	var sheath := _vermilion_sheath
+	var silver := _material(Color("b8bfd1"),0.54,0.34)
+	var honed := _material(Color("e1e7f5"),0.43,0.29)
+	var ridge := _material(Color("8b95ae"),0.47,0.36)
+	var collar := _material(Color("e3dfd2"),0.22,0.42)
+	var indigo := _material(Color("5146a2"),0.29,0.36)
+	var slate := _material(Color("465474"),0.43,0.37)
+	var enamel := _material(Color("18254b"),0.31,0.43)
+	var grip := _material(Color("24365d"),0.09,0.73)
+	var teal := _material(Color("469992"),0.18,0.53)
+	var ice := _material(Color("74b0dc"),0.29,0.38)
+	var profile: Array[Vector3] = [
+		Vector3(-0.024,0.024,EDGE_BASE.y), Vector3(-0.024,0.024,0.16),
+		Vector3(-0.024,0.024,0.714), Vector3(-0.0002,0.0002,EDGE_TIP.y),
+	]
+	_ceremonial_blade(blade,profile,0.008,0.21,silver,honed,ridge)
+	_box(blade,Vector3(0.042,0.164,0.036),Vector3(0,-0.088,0),grip)
+	for at in [-0.055,-0.119]:
+		_box(blade,Vector3(0.043,0.014,0.037),Vector3(0,at,0),teal)
+	_box(blade,Vector3(0.045,0.009,0.042),Vector3(0,-0.176,0),slate)
+	_box(blade,Vector3(0.055,0.026,0.053),Vector3(0,-0.190,0),slate)
+	_box(blade,Vector3(0.042,0.011,0.044),Vector3(0,-0.207,0),indigo)
+	_box(blade,Vector3(0.067,0.025,0.046),Vector3(0,-0.009,0),indigo)
+	_box(blade,Vector3(0.046,0.032,0.049),Vector3(0,0.014,0),collar)
+	for side: float in [-1.0,1.0]:
+		# The shorter bent tabs leave an open slot around the longer blade-side rail.
+		var inner: Array[Vector2] = [Vector2(side*0.018,0.026),Vector2(side*0.046,0.057),Vector2(side*0.046,0.160),Vector2(side*0.023,0.184)]
+		var outer: Array[Vector2] = [Vector2(side*0.030,-0.015),Vector2(side*0.068,0.011),Vector2(side*0.068,0.056)]
+		for rail: Array[Vector2] in [inner,outer]:
+			for index in range(rail.size()-1):
+				_guard_link(blade,rail[index],rail[index+1],0.013,0.029,indigo)
+		_box(blade,Vector3(0.010,0.101,0.003),Vector3(0,0.078,side*0.0095),ice)
+		_box(blade,Vector3(0.007,0.007,0.003),Vector3(0,0.130,side*0.0095),ice).rotation.z = PI*0.25
+
+	_faceted_sheath(sheath,[Vector2(0.037,-0.028),Vector2(0.035,-0.845)],0.021,enamel,slate)
+	_faceted_sheath(sheath,[Vector2(0.042,-0.015),Vector2(0.042,-0.040),Vector2(0.030,-0.072)],0.024,silver,ridge)
+	_faceted_sheath(sheath,[Vector2(0.037,-0.829),Vector2(0.032,-0.864),Vector2(0.012,-0.902)],0.023,silver,ridge)
+	for face: float in [-1.0,1.0]:
+		for side: float in [-1.0,1.0]:
+			_box(sheath,Vector3(0.006,0.78,0.004),Vector3(side*0.014,-0.456,face*0.022),indigo)
+
+
+func _build_gilded_crown() -> void:
+	var blade := _frost_blade
+	var sheath := _frost_sheath
+	var silver := _material(Color("c4cbd8"),0.57,0.30)
+	var honed := _material(Color("f0eff0"),0.42,0.25)
+	var ridge := _material(Color("929cb4"),0.48,0.34)
+	var pale_gold := _material(Color("d9ad4e"),0.56,0.31)
+	var shadow_gold := _material(Color("9a7430"),0.50,0.36)
+	var royal_blue := _material(Color("233781"),0.19,0.48)
+	var navy := _material(Color("151e4b"),0.21,0.45)
+	var profile: Array[Vector3] = [
+		Vector3(-0.029,0.029,EDGE_BASE.y), Vector3(-0.027,0.027,0.24),
+		Vector3(-0.020,0.020,0.62), Vector3(-0.016,0.016,0.773),
+		Vector3(-0.0002,0.0002,EDGE_TIP.y),
+	]
+	_ceremonial_blade(blade,profile,0.009,0.19,silver,honed,ridge)
+	_box(blade,Vector3(0.041,0.175,0.035),Vector3(0,-0.110,0),royal_blue)
+	_box(blade,Vector3(0.047,0.015,0.041),Vector3(0,-0.197,0),shadow_gold)
+	_box(blade,Vector3(0.057,0.030,0.049),Vector3(0,-0.215,0),pale_gold)
+	_box(blade,Vector3(0.041,0.010,0.034),Vector3(0,-0.231,0),pale_gold)
+	_box(blade,Vector3(0.218,0.017,0.043),Vector3(0,-0.019,0),shadow_gold)
+	_box(blade,Vector3(0.197,0.041,0.051),Vector3(0,-0.005,0),pale_gold)
+	_box(blade,Vector3(0.083,0.052,0.057),Vector3(0,-0.008,0),pale_gold)
+	_box(blade,Vector3(0.063,0.020,0.044),Vector3(0,0.024,0),shadow_gold)
+	_box(blade,Vector3(0.065,0.010,0.036),Vector3(0,0.038,0),pale_gold)
+	for side: float in [-1.0,1.0]:
+		_box(blade,Vector3(0.030,0.039,0.036),Vector3(side*0.075,0.008,0),shadow_gold)
+		_box(blade,Vector3(0.016,0.027,0.038),Vector3(side*0.102,-0.016,0),pale_gold)
+	for face: float in [-1.0,1.0]:
+		_box(blade,Vector3(0.053,0.021,0.004),Vector3(0,-0.006,face*0.030),navy)
+		for side: float in [-1.0,1.0]:
+			_box(blade,Vector3(0.030,0.015,0.004),Vector3(side*0.067,-0.003,face*0.027),royal_blue)
+		for index in range(4):
+			_box(blade,Vector3(0.008,0.008,0.004),Vector3(0,-0.050-float(index)*0.039,face*0.019),pale_gold)
+
+	_faceted_sheath(sheath,[Vector2(0.041,-0.016),Vector2(0.041,-0.32),Vector2(0.027,-0.826)],0.022,navy,royal_blue)
+	_box(sheath,Vector3(0.102,0.019,0.055),Vector3(0,-0.025,0),pale_gold)
+	_box(sheath,Vector3(0.089,0.032,0.049),Vector3(0,-0.045,0),shadow_gold)
+	_box(sheath,Vector3(0.083,0.025,0.045),Vector3(0,-0.071,0),pale_gold)
+	for side: float in [-1.0,1.0]:
+		_guard_link(sheath,Vector2(side*0.041,-0.077),Vector2(side*0.041,-0.32),0.004,0.045,pale_gold)
+		_guard_link(sheath,Vector2(side*0.041,-0.32),Vector2(side*0.027,-0.823),0.004,0.043,pale_gold)
+	_box(sheath,Vector3(0.062,0.024,0.047),Vector3(0,-0.824,0),pale_gold)
+	_faceted_sheath(sheath,[Vector2(0.028,-0.829),Vector2(0.024,-0.854),Vector2(0.010,-0.904)],0.021,pale_gold,shadow_gold)
+
+
+func _guard_link(parent: Node3D, from: Vector2, to: Vector2, width: float, depth: float, material: StandardMaterial3D) -> void:
+	var midpoint := (from+to)*0.5
+	var along := to-from
+	var link := _box(parent,Vector3(width,along.length()+width*0.32,depth),Vector3(midpoint.x,midpoint.y,0),material)
+	link.rotation.z = atan2(-along.x,along.y)
+
+
+func _ceremonial_blade(parent: Node3D, profile: Array[Vector3], depth: float, ridge: float,
+		face: StandardMaterial3D, edge: StandardMaterial3D, inlay: StandardMaterial3D) -> void:
+	var surfaces: Array[SurfaceTool] = [SurfaceTool.new(),SurfaceTool.new(),SurfaceTool.new()]
+	for surface in surfaces: surface.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var facets := [surfaces[1],surfaces[0],surfaces[2],surfaces[0],surfaces[1]]
+	for side: float in [1.0,-1.0]:
+		var row := PackedVector3Array()
+		for station in profile:
+			var thickness := minf(depth,(station.y-station.x)*0.19)*side
+			var next := PackedVector3Array([
+				Vector3(station.x,station.z,0),
+				Vector3(lerpf(station.x,station.y,0.17),station.z,thickness*0.67),
+				Vector3(lerpf(station.x,station.y,0.5-ridge*0.5),station.z,thickness),
+				Vector3(lerpf(station.x,station.y,0.5+ridge*0.5),station.z,thickness),
+				Vector3(lerpf(station.x,station.y,0.83),station.z,thickness*0.67),
+				Vector3(station.y,station.z,0),
+			])
+			if not row.is_empty():
+				for index in range(facets.size()):
+					_blade_quad(facets[index],row[index],row[index+1],next[index+1],next[index],side < 0.0)
+			row = next
+	var instance := MeshInstance3D.new()
+	var mesh := ArrayMesh.new()
+	for surface in surfaces: surface.commit(mesh)
+	instance.mesh = mesh
+	instance.set_surface_override_material(0,face)
+	instance.set_surface_override_material(1,edge)
+	instance.set_surface_override_material(2,inlay)
+	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(instance)
+
+
+func _faceted_sheath(parent: Node3D, profile: Array[Vector2], depth: float,
+		lacquer: StandardMaterial3D, rim: StandardMaterial3D) -> void:
+	var body := SurfaceTool.new()
+	var corner := SurfaceTool.new()
+	body.begin(Mesh.PRIMITIVE_TRIANGLES)
+	corner.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var row := PackedVector3Array()
+	for station in profile:
+		var x: float = station.x
+		var y: float = station.y
+		var next := PackedVector3Array([
+			Vector3(-x+0.009,y,-depth),Vector3(x-0.009,y,-depth),Vector3(x,y,-depth+0.008),
+			Vector3(x,y,depth-0.008),Vector3(x-0.009,y,depth),Vector3(-x+0.009,y,depth),
+			Vector3(-x,y,depth-0.008),Vector3(-x,y,-depth+0.008),
+		])
+		if not row.is_empty():
+			for index in range(row.size()):
+				var following := (index+1)%row.size()
+				_blade_quad(body if index%2 == 0 else corner,row[index],row[following],next[following],next[index],false)
+		row = next
+	var instance := MeshInstance3D.new()
+	var mesh := body.commit()
+	corner.commit(mesh)
+	instance.mesh = mesh
+	instance.set_surface_override_material(0,lacquer)
+	instance.set_surface_override_material(1,rim)
+	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(instance)
 
 
 func _build_double_energy_grip(black: StandardMaterial3D, silver: StandardMaterial3D, red: StandardMaterial3D) -> void:
@@ -808,11 +962,12 @@ func populate_shop_preview(parent: Node3D) -> void:
 
 func _copy_shop_meshes(source: Node3D, parent: Node3D, pose: Transform3D) -> void:
 	for child in source.get_children():
-		if not child is Node3D or not child.visible or child in _blade_cut_markers: continue
+		if not child is Node3D or not child.visible: continue
 		var local_pose: Transform3D = child.transform
 		if child in _maul_emitters or child.name == &"PlasmaBlade": local_pose.basis = local_pose.basis.orthonormalized()
 		var staged_pose := pose*local_pose
 		if child is MeshInstance3D:
+			if child in _blade_cut_markers: continue
 			var copy := MeshInstance3D.new()
 			copy.mesh = child.mesh
 			copy.material_override = child.material_override
@@ -921,16 +1076,19 @@ func _update_weapon_presentation(real_delta: float) -> void:
 
 
 func _update_dual_swords(real_delta: float) -> void:
-	for hand in [-1, 1]:
-		var root := _dual_left if hand < 0 else _dual_right
-		if _mode == "parry":
-			var guard := _dual_guard(hand)
-			guard.origin += _recoil
-			root.transform = root.transform.interpolate_with(guard, 1.0 - exp(-real_delta * 36.0))
-		elif _weapon_hand == hand and _mode in ["slash", "held"]:
-			root.transform = _drawn.transform
-		else:
-			root.transform = root.transform.interpolate_with(_dual_rest(hand), 1.0 - exp(-real_delta * 15.0))
+	if has_dual_held_blades():
+		_sync_dual_held_poses()
+	else:
+		for hand in [-1, 1]:
+			var root := _dual_left if hand < 0 else _dual_right
+			if _mode == "parry":
+				var guard := _dual_guard(hand)
+				guard.origin += _recoil
+				root.transform = root.transform.interpolate_with(guard, 1.0 - exp(-real_delta * 36.0))
+			elif _weapon_hand == hand and _mode == "slash":
+				root.transform = _drawn.transform
+			else:
+				root.transform = root.transform.interpolate_with(_dual_rest(hand), 1.0 - exp(-real_delta * 15.0))
 	if _mode not in ["slash", "held"]:
 		_drawn.transform = (_dual_left if _weapon_hand < 0 else _dual_right).transform
 	if _weapon_skin != "plasma":
@@ -945,6 +1103,19 @@ func _update_dual_swords(real_delta: float) -> void:
 		for node in _dual_plasma:
 			var blade := node.get_node("PlasmaBlade") as Node3D
 			blade.scale.y = maxf(0.01, _plasma_ignition)
+
+
+func has_dual_held_blades() -> bool:
+	return _weapon_family == "dual" and _mode == "held"
+
+
+func _sync_dual_held_poses() -> void:
+	var primary := _dual_left if _weapon_hand < 0 else _dual_right
+	var partner := _dual_right if _weapon_hand < 0 else _dual_left
+	primary.transform = _drawn.transform
+	# The view model is in camera space. A half-turn around its depth axis
+	# mirrors the projected hilt, blade direction and actual point of contact.
+	partner.transform = DUAL_HELD_HALF_TURN * primary.transform
 
 
 func _build_sheath_alert(ivory: StandardMaterial3D) -> void:
@@ -1066,11 +1237,12 @@ func set_pose(mode: String, progress: float = 0.0, stroke: Vector2 = Vector2.ZER
 
 
 func get_light_slash_count() -> int:
-	return LIGHT_SLASHES.size()
+	return _light_slash_set().size()
 
 
 func get_light_slash_definition(index: int) -> Dictionary:
-	var definition := LIGHT_SLASHES[posmod(index, LIGHT_SLASHES.size())].duplicate(true)
+	var styles := _light_slash_set()
+	var definition := styles[posmod(index, styles.size())].duplicate(true)
 	if _weapon_family == "dual" and signf(definition.swing.x) == float(_weapon_hand):
 		definition.swing.x *= -1.0
 		definition.lean.y *= -1.0
@@ -1079,6 +1251,10 @@ func get_light_slash_definition(index: int) -> Dictionary:
 			definition.arcs[key].x *= -1.0
 			definition.wrists[key] *= Vector3(1, -1, -1)
 	return definition
+
+
+func _light_slash_set() -> Array[Dictionary]:
+	return LONG_LIGHT_SLASHES if _weapon_family == "long" else LIGHT_SLASHES
 
 
 func play_slash(direction: Vector2 = Vector2(1.0, -0.45), style_index: int = -1) -> void:
@@ -1100,7 +1276,7 @@ func play_slash(direction: Vector2 = Vector2(1.0, -0.45), style_index: int = -1)
 	_sheathing = false
 	_parry_reacting = false
 	_adopted_held_pose = false
-	_light_slash_style = posmod(style_index if style_index >= 0 else _light_slash_style + 1, LIGHT_SLASHES.size())
+	_light_slash_style = posmod(style_index if style_index >= 0 else _light_slash_style + 1, get_light_slash_count())
 	var definition := get_light_slash_definition(_light_slash_style)
 	_light_slash_duration = float(definition.duration)
 	_light_slash_times = definition.times
@@ -1125,7 +1301,9 @@ func play_slash(direction: Vector2 = Vector2(1.0, -0.45), style_index: int = -1)
 	if _weapon_family == "dual":
 		(_dual_left if _weapon_hand < 0 else _dual_right).transform = _drawn.transform
 	_update_blade_cut_marker()
-	animation_event.emit(&"blade_whoosh", 0.90 + float(_light_slash_style % 4) * 0.06)
+	var whoosh := 0.90 + float(_light_slash_style % 4) * 0.06
+	if _weapon_family == "long": whoosh += 0.16
+	animation_event.emit(&"blade_whoosh", whoosh)
 
 
 func get_light_slash_cut_path(viewport_size: Vector2) -> PackedVector2Array:
@@ -1211,14 +1389,15 @@ func set_grip_motion(grip: Vector2, direction: Vector2, travel_pixels: float, vi
 		_held_turn_sign = signf(turn)
 	_held_twist_velocity += clampf(turn * 5.0 + motion.x / maxf(viewport_size.x, 1.0) * 1.4, -1.1, 1.1)
 	_held_whoosh_distance += travel_pixels
+	if _mode == "held" and travel_pixels > 0.0:
+		held_blade_motion.emit(travel_pixels / maxf(viewport_size.y, 1.0))
 	if travel_pixels > 0.0 and _held_whoosh_distance > viewport_size.y * 0.105 and _elapsed - _last_held_whoosh > 0.095:
-		animation_event.emit(&"blade_whoosh", clampf(_held_whoosh_distance / maxf(viewport_size.y * 0.24, 1.0), 0.3, 1.0))
+		animation_event.emit(&"held_slash", clampf(_held_whoosh_distance / maxf(viewport_size.y * 0.24, 1.0), 0.3, 1.0))
 		_held_whoosh_distance = 0.0
 		_last_held_whoosh = _elapsed
 	if _mode == "held" and is_instance_valid(_drawn):
 		_apply_held_pose(viewport_size)
-		if _weapon_family == "dual":
-			(_dual_left if _weapon_hand < 0 else _dual_right).transform = _drawn.transform
+		if has_dual_held_blades(): _sync_dual_held_poses()
 
 
 func transform_for_grip(grip: Vector2, direction: Vector2, viewport_size: Vector2) -> Transform3D:
@@ -1303,7 +1482,8 @@ func get_contact_world_position() -> Vector3:
 
 
 func get_animation_debug_state() -> Dictionary:
-	var style_name := String(LIGHT_SLASHES[_light_slash_style].name) if _light_slash_style >= 0 else ""
+	var styles := _light_slash_set()
+	var style_name := String(styles[_light_slash_style % styles.size()].name) if _light_slash_style >= 0 else ""
 	var screen := Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
 	var tip := _camera.unproject_position(_drawn.to_global(_blade_tip()))
 	var grip := get_grip_screen_position()
@@ -1496,6 +1676,8 @@ func _sample_arm_keys(keys: Array[Dictionary], time: float) -> Transform3D:
 
 func _make_slash_keys() -> Array[Dictionary]:
 	var definition := get_light_slash_definition(_light_slash_style)
+	if _weapon_family == "long":
+		return _make_long_slash_keys(definition)
 	var angle := atan2(-_swing_direction.x, -_swing_direction.y)
 	var lean: Vector2 = definition.lean
 	var contact_basis := Basis(Quaternion.from_euler(Vector3(lean.x, lean.y, angle)))
@@ -1549,6 +1731,30 @@ func _make_slash_keys() -> Array[Dictionary]:
 	ready.origin = last_pose * GRIP_POINT + Vector3(-outgoing.x * 0.025, -0.025, 0.055) - ready.basis * GRIP_POINT
 	ready = _present_slash_face(_keep_hilt_adoptable(ready, true))
 	keys.append(_arm_key(float(definition.duration), ready, elbow * 0.55 + Vector3(-outgoing.y * 0.20, outgoing.x * 0.28, side * -0.28)))
+	return keys
+
+
+func _make_long_slash_keys(definition: Dictionary) -> Array[Dictionary]:
+	var angle := atan2(-_swing_direction.x, -_swing_direction.y)
+	var lean: Vector2 = definition.lean
+	var basis := Basis(Quaternion.from_euler(Vector3(lean.x, lean.y, angle)))
+	if _slash_inheritance > 0.0:
+		basis = Basis(basis.get_rotation_quaternion().slerp(_slash_predecessor.basis.get_rotation_quaternion(), _slash_inheritance * 0.45))
+	var contact := Transform3D(basis, Vector3(0.0, 0.0, -float(definition.depth)) - basis * _blade_contact())
+	# The immediate cut still comes from the extended blade on the real
+	# contact frame. Subsequent keys put the grip out on the far shoulder,
+	# then brake and take up weight before returning to an adoptable pose.
+	var direction := Vector3(_swing_direction.x, -_swing_direction.y, 0.0)
+	var elbow := Vector3(-direction.y * 0.17, direction.x * 0.21, -direction.x * 0.23)
+	var keys: Array[Dictionary] = [_arm_key(0.0, _present_slash_face(contact), elbow)]
+	var times := [definition.times.x, definition.times.y, definition.times.z, definition.duration]
+	var viewport_size := get_viewport().get_visible_rect().size
+	for index in range(times.size()):
+		var grip: Vector3 = definition.grips[index]
+		var ray := _camera.project_local_ray_normal(Vector2(grip.x, grip.y) * viewport_size)
+		var pose := _grip_pose(ray * (grip.z / maxf(-ray.z, 0.001)), definition.angles[index])
+		pose = _present_slash_face(_keep_hilt_adoptable(pose, index >= 2))
+		keys.append(_arm_key(float(times[index]), pose, elbow * [1.4, 1.9, 1.6, 1.25][index]))
 	return keys
 
 

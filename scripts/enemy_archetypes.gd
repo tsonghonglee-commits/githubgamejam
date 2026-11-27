@@ -46,12 +46,13 @@ static func emitters(kind: String) -> Array[Dictionary]:
 
 
 static func emitter_intact(enemy, part: int) -> bool:
+	var padding := Vector3.ONE * (float(enemy._cell) * 0.5 if enemy.low_performance_model else 0.0)
 	for emitter: Dictionary in emitters(str(enemy.enemy_kind)):
 		if int(emitter.part) != part: continue
 		for index in enemy._live_indices:
 			if enemy._voxels[index] == 0 or enemy._part_ids[index] != part: continue
 			var delta: Vector3 = (enemy._cell_points[index]-Vector3(emitter.point)).abs()
-			var half: Vector3 = emitter.half
+			var half: Vector3 = Vector3(emitter.half) + padding
 			if delta.x <= half.x and delta.y <= half.y and delta.z <= half.z:
 				return true
 	return false

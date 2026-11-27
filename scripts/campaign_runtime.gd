@@ -21,6 +21,7 @@ var boss_environment: Node3D
 var run: Dictionary = {}
 var active: bool = false
 var assets_ready: bool = false
+var prepared_low_performance := false
 var preparing: bool = false
 var consumed: bool = false
 var pending_start: bool = false
@@ -30,6 +31,8 @@ var current_series_id: int = 1
 var run_time: float = 0.0
 var warm_completed: int = 0
 var warm_total: int = 0
+var _warmed_catalog: Dictionary = {false:{},true:{}}
+var _render_warmup_done := false
 var spawn_queue: Array[Dictionary] = []
 var wave_cursor: int = 0
 var skipped_waves: int = 0
@@ -65,10 +68,6 @@ func configure(owner_game: Node3D) -> void:
 func prepare_new_run(auto_start: bool = false) -> void:
 	pending_start = pending_start or auto_start
 	if preparing: return
-	preparing = true
-	assets_ready = false
-	active = false
-	phase = "preparing"
 	var rng := RandomNumberGenerator.new()
 	rng.randomize()
 	var seed_value: int = rng.randi()
@@ -76,6 +75,20 @@ func prepare_new_run(auto_start: bool = false) -> void:
 		if argument.begins_with("--campaign-seed="):
 			seed_value = int(argument.trim_prefix("--campaign-seed="))
 	run = Director.build_run(seed_value)
+	_begin_catalog_warmup()
+
+
+func refresh_prepared_mode() -> void:
+	if preparing or active or run.is_empty() or prepared_low_performance == bool(game.ui_settings.low_performance_mode):
+		return
+	_begin_catalog_warmup()
+
+
+func _begin_catalog_warmup() -> void:
+	preparing = true
+	assets_ready = false
+	active = false
+	phase = "preparing"
 	warm_total = run.catalog.size()
 	warm_completed = 0
 	call_deferred("_warm_catalog")
@@ -83,42 +96,64 @@ func prepare_new_run(auto_start: bool = false) -> void:
 
 func _warm_catalog() -> void:
 	var stage: Node3D
-	if DisplayServer.get_name() != "headless":
-		stage = Node3D.new()
-		stage.name = "CampaignPreparation"
-		game.add_child(stage)
-		var cover: MeshInstance3D = game._box(stage,Vector3(50,30,0.2),Vector3(0,3,-9),game._material(Color("14212b"),true))
-		cover.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		await game.series_scenery.warm_for_menu()
-		await boss_environment.warm_for_menu()
-	for kind: String in run.catalog:
+	var render_warmup := DisplayServer.get_name() != "headless" and not OS.has_feature("web")
+	while true:
 		if not is_instance_valid(game) or not game.is_inside_tree(): return
-		game.EnemyScript.prewarm_models([kind])
-		if stage != null:
-			var actor: Node3D = game.EnemyScript.new()
-			stage.add_child(actor)
-			actor.configure(kind,1)
-			if game.SeriesScript.supports(kind):
-				game.series_combat.WeaponContact.prepare(actor,game.SeriesScript.integrity_layout(kind))
-			actor.position = Vector3(0,-0.055,-14)
-			actor.set_process(false)
-			actor.set_action("recover",1.0)
-			var new_boss: bool = game.SeriesScript.supports(kind) and bool(game.SeriesScript.info(kind).boss)
-			if kind not in ["boss","boss_carrier"] and (not game._is_flying_kind(kind) or new_boss):
-				actor.set_meta("entry_active",true)
-				actor.set_entry_visibility(0.5)
+		var low_performance := bool(game.ui_settings.low_performance_mode)
+		var warmed: Dictionary = _warmed_catalog[low_performance]
+		var pending: Array[String] = []
+		for kind: String in run.catalog:
+			if not warmed.has(kind): pending.append(kind)
+		warm_completed = warm_total - pending.size()
+		if render_warmup and stage == null and (not pending.is_empty() or not _render_warmup_done):
+			stage = Node3D.new()
+			stage.name = "CampaignPreparation"
+			game.add_child(stage)
+			var cover: MeshInstance3D = game._box(stage,Vector3(50,30,0.2),Vector3(0,3,-9),game._material(Color("14212b"),true))
+			cover.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			if not _render_warmup_done:
+				await game.series_scenery.warm_for_menu()
+				if not is_instance_valid(game) or not game.is_inside_tree(): return
+				await boss_environment.warm_for_menu()
+		for kind in pending:
+			if not is_instance_valid(game) or not game.is_inside_tree(): return
+			if low_performance != bool(game.ui_settings.low_performance_mode): break
+			game.EnemyScript.prewarm_models([kind],low_performance)
+			if stage != null:
+				var actor: Node3D = game.EnemyScript.new()
+				stage.add_child(actor)
+				actor.configure(kind,1,-1,low_performance)
+				if game.SeriesScript.supports(kind):
+					game.series_combat.WeaponContact.prepare(actor,game.SeriesScript.integrity_layout(kind))
+				actor.position = Vector3(0,-0.055,-14)
+				actor.set_process(false)
+				actor.set_action("recover",1.0)
+				var new_boss: bool = game.SeriesScript.supports(kind) and bool(game.SeriesScript.info(kind).boss)
+				if kind not in ["boss","boss_carrier"] and (not game._is_flying_kind(kind) or new_boss):
+					actor.set_meta("entry_active",true)
+					actor.set_entry_visibility(0.5)
+				await RenderingServer.frame_post_draw
+				if not is_instance_valid(game) or not game.is_inside_tree(): return
+				if is_instance_valid(actor): actor.queue_free()
+			warmed[kind] = true
+			warm_completed += 1
+			await game.get_tree().process_frame
+		if not is_instance_valid(game) or not game.is_inside_tree(): return
+		if stage != null and not _render_warmup_done:
+			for kind in ["sword_wave","ink_spear","seal","buckshot","needle","beacon","electric_wave","torpedo","plasma_lance","cannon_orb"]:
+				var shot: Node3D = game.ProjectileScript.new()
+				stage.add_child(shot)
+				shot.position = Vector3(0,1.65,-14)
+				shot.configure(kind)
+				shot.advance(0.01,Vector3.BACK)
 			await RenderingServer.frame_post_draw
-			actor.queue_free()
-		warm_completed += 1
-		await game.get_tree().process_frame
+			if not is_instance_valid(game) or not game.is_inside_tree(): return
+			_render_warmup_done = true
+		# The setting can change between render frames while this catalog warms.
+		if low_performance == bool(game.ui_settings.low_performance_mode):
+			prepared_low_performance = low_performance
+			break
 	if stage != null:
-		for kind in ["sword_wave","ink_spear","seal","buckshot","needle","beacon","electric_wave","torpedo","plasma_lance","cannon_orb"]:
-			var shot: Node3D = game.ProjectileScript.new()
-			stage.add_child(shot)
-			shot.position = Vector3(0,1.65,-14)
-			shot.configure(kind)
-			shot.advance(0.01,Vector3.BACK)
-		await RenderingServer.frame_post_draw
 		stage.queue_free()
 	preparing = false
 	assets_ready = true
@@ -139,6 +174,10 @@ func ensure_ready_for_start() -> bool:
 		game.state = "menu"
 		game.sword.visible = false
 		prepare_new_run(true)
+		return false
+	if prepared_low_performance != bool(game.ui_settings.low_performance_mode):
+		pending_start = true
+		refresh_prepared_mode()
 		return false
 	return true
 

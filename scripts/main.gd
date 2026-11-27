@@ -43,6 +43,9 @@ const HEAVY_WAVE_SPEED := 62.0
 const HEAVY_WAVE_RANGE := 46.0
 const HEAVY_WAVE_HALF_SPAN := 1.42
 const HEAVY_WAVE_HALF_HEIGHT := 0.115
+const HEAVY_ARMOR_BREAK_CHARGE := 0.65
+const LONG_LIGHT_POWER_BASE := 1.10
+const LONG_LIGHT_POWER_PER_GEAR := 0.52
 const ENEMY_RUN_SPEED := 2.8
 const PLAYER_CUT_MIN_Z := -32.0
 const PLAYER_CUT_MAX_Z := -0.5
@@ -65,6 +68,7 @@ const CUT_POPUP_LIFE := 0.55
 const CUT_POPUP_SLOTS := 6
 const SLASH_STAMP_MIN_CELLS := 230
 const CUT_SUBMISSION_BUDGET_USEC := 3500
+const COMPACT_ASYNC_MIN_CELLS := 4000
 const CUT_UPLOAD_AFTER_RESOLUTION_USEC := 1400
 const CUT_SELECTION_SHARDS := 6
 const PROJECTILE_SPEED_SCALE: float = 2.0 / 3.0
@@ -282,7 +286,10 @@ var shop_message := ""
 var _run_currency := 0
 var _reward_currency := true
 var menu_prepared := true
-var ui_settings := {"volume":1.0,"fullscreen":true,"vsync":true,"msaa":true,"cut_popups":true,"adaptive_slowdown":true,"language":Locale.DEFAULT}
+var _returning_to_menu := false
+var _menu_return_cover: ColorRect
+var ui_settings := {"volume":1.0,"slash_drag_sensitivity":1.0,"fullscreen":true,"vsync":true,"msaa":true,"cut_popups":true,"adaptive_slowdown":true,"low_performance_mode":HudScript.LOW_PERFORMANCE_MODE_DEFAULT,"language":Locale.DEFAULT}
+var run_low_performance_mode := false
 var ui_settings_path := UI_PREFERENCES_FILE
 var ui_quit_requested := false
 var ui_quit_count := 0
@@ -290,6 +297,7 @@ var _ui_preferences_enabled := true
 var _ui_settings_dirty := false
 var _ui_settings_save_delay := 0.0
 var _ui_pointer_capture_until_release := false
+var _web_pointer_locked := false
 var campaign: RefCounted
 var series_combat: RefCounted
 var series_scenery: Node3D
@@ -335,14 +343,16 @@ func _prepare_title() -> void:
 	if DisplayServer.get_name() != "headless":
 		await RenderingServer.frame_post_draw
 	ProjectileScript.prewarm()
-	EnemyScript.prewarm_normal_model()
+	var low_performance := bool(ui_settings.low_performance_mode)
+	EnemyScript.prewarm_normal_model(low_performance)
 	for kind in ["tank", "ranged", "boss", "drone", "missile_drone", "barrier", "beam", "shield_drone", "interceptor", "mine_layer", BOSS_CARRIER_KIND]:
-		EnemyScript.prewarm_models([kind])
+		EnemyScript.prewarm_models([kind],low_performance)
 		if DisplayServer.get_name() != "headless":
 			await get_tree().process_frame
 	if is_instance_valid(title_attract):
 		await title_attract.prepare_roster()
-	await _build_menu_showcase()
+	if not OS.has_feature("web"):
+		await _build_menu_showcase(low_performance)
 	menu_prepared = true
 	campaign.prepare_new_run(false)
 	if "--preview" in OS.get_cmdline_user_args():
@@ -358,6 +368,8 @@ func _exit_tree() -> void:
 
 
 func _notification(what: int) -> void:
+	if _returning_to_menu:
+		return
 	if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED]:
 		_ui_pointer_capture_until_release = false
 		if is_instance_valid(hud) and hud.has_method("cancel_menu_gesture"):
@@ -379,6 +391,9 @@ func is_mobile_input_enabled() -> bool:
 
 
 func _input(event: InputEvent) -> void:
+	if _returning_to_menu:
+		get_viewport().set_input_as_handled()
+		return
 	if _ui_pointer_capture_until_release and event is InputEventMouse:
 		if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT and not event.pressed:
 			_ui_pointer_capture_until_release = false
@@ -391,6 +406,15 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 			return
 		if state == "menu" and not test_mode:
+			return
+	if OS.has_feature("web") and state == "playing" and not touch_mode and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+			_ui_pointer_capture_until_release = true
+			get_viewport().set_input_as_handled()
+			return
+		if event is InputEventMouse:
+			get_viewport().set_input_as_handled()
 			return
 	if is_instance_valid(touch_controls) and touch_controls.handle_event(event):
 		get_viewport().set_input_as_handled()
@@ -468,12 +492,7 @@ func _input(event: InputEvent) -> void:
 			movement = press_drag
 			press_drag = Vector2.ZERO
 		if slashing:
-			var previous: Vector2 = slash_cursor
-			slash_cursor += movement * 1.05
-			var viewport_size: Vector2 = get_viewport().get_visible_rect().size
-			slash_cursor = slash_cursor.clamp(Vector2(2, 2), viewport_size - Vector2(2, 2))
-			if previous.distance_squared_to(slash_cursor) > 0.001:
-				pending_strokes.append([previous, slash_cursor])
+			drag_blade(movement)
 		else:
 			aim_angles.x = clampf(aim_angles.x - event.relative.x * 0.0016, -0.36, 0.36)
 			aim_angles.y = clampf(aim_angles.y - event.relative.y * 0.0016, -0.20, 0.20)
@@ -537,9 +556,12 @@ func mobile_end_blade() -> void:
 	pending_strokes.clear()
 
 
-func mobile_drag_blade(movement: Vector2) -> void:
+func drag_blade(movement: Vector2) -> void:
+	if not slashing:
+		return
 	var previous: Vector2 = slash_cursor
-	slash_cursor = (slash_cursor + movement * 1.05).clamp(Vector2(2, 2), get_viewport().get_visible_rect().size - Vector2(2, 2))
+	var gain := 1.05 * float(ui_settings.slash_drag_sensitivity)
+	slash_cursor = (slash_cursor + movement * gain).clamp(Vector2(2, 2), get_viewport().get_visible_rect().size - Vector2(2, 2))
 	if previous.distance_squared_to(slash_cursor) > 0.001:
 		pending_strokes.append([previous, slash_cursor])
 
@@ -559,6 +581,8 @@ func start_game() -> void:
 			if is_instance_valid(enemy): enemy.set_meta("simulation_scale",0.0)
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 		return
+	# Keep one density throughout a run, including enemies spawned after a pause.
+	run_low_performance_mode = bool(ui_settings.low_performance_mode)
 	_flush_weapon_currency()
 	_restore_deployment_clearance()
 	boss_carrier = null
@@ -669,13 +693,13 @@ func start_game() -> void:
 	stroke_alpha = 0.0
 	slash_cursor = get_viewport().get_visible_rect().size * 0.5
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if touch_mode else Input.MOUSE_MODE_CAPTURED
-	audio.play_event("start")
+	audio.play_event("ui_start")
 	_notice("斩断发光核心或颈腰连接 · 任意一道漏敌都会受伤", 6.0)
 	if campaign != null and not training and not _tutorial_active() and weapon_trial_id.is_empty(): campaign.begin_run()
 	_record_combat("start")
 
 
-func _build_menu_showcase() -> void:
+func _build_menu_showcase(low_performance: bool) -> void:
 	if DisplayServer.get_name() == "headless" or OS.has_feature("android") or OS.has_feature("ios"):
 		return
 	menu_prepared = false
@@ -690,7 +714,7 @@ func _build_menu_showcase() -> void:
 	for kind in ["normal","tank","ranged","boss","drone","missile_drone","barrier","beam","normal","shield_drone","interceptor","mine_layer",BOSS_CARRIER_KIND]:
 		var actor = EnemyScript.new()
 		menu_showcase.add_child(actor)
-		actor.configure(kind,1)
+		actor.configure(kind,1,-1,low_performance)
 		actor.position = Vector3(0,-0.055,-130.0 if models.size() == 8 else -14.0)
 		actor.set_meta("simulation_scale",0.0)
 		actor.set_meta("flythrough_enabled",false)
@@ -714,6 +738,8 @@ func _build_menu_showcase() -> void:
 	var cut_point: Vector3 = models[0].to_global(models[0]._part_pose(1)*Vector3(-0.70,1.475,0.20))
 	var screen := camera.unproject_position(cut_point)
 	models[0].cut_screen(camera,screen-Vector2(4,0),screen+Vector2(4,0),0.4)
+	if low_performance:
+		models[0].cut_screen(camera,screen-Vector2(4,0),screen+Vector2(4,0),0.4)
 	# Render the ground-arrival shader variants behind the existing cover
 	# during menu preparation rather than first creating them on the highway.
 	for index in [1,2,8]:
@@ -812,6 +838,8 @@ func _resume_game() -> void:
 
 
 func _reset_input() -> void:
+	if is_instance_valid(audio):
+		audio.set_held_active(false)
 	if is_instance_valid(touch_controls):
 		touch_controls.release_all()
 	left_down = false
@@ -857,6 +885,56 @@ func _start_game_from_ui(reset_mode: bool = true) -> void:
 
 
 func _return_to_menu() -> void:
+	if _returning_to_menu:
+		return
+	_returning_to_menu = true
+	hud.cancel_menu_gesture()
+	audio.set_held_active(false)
+	audio.set_runner_motion(0.0,0.0,false,0.0)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	var draw_transition := DisplayServer.get_name() != "headless"
+	if draw_transition:
+		_menu_return_cover.show()
+		await _fade_menu_return_cover(1.0, 0.14)
+		await RenderingServer.frame_post_draw
+	# Let workers finish without blocking a rendered frame. Pending blade
+	# gestures belong to the run being left and do not submit new cuts.
+	while _cut_worker_task >= 0 and not WorkerThreadPool.is_group_task_completed(_cut_worker_task):
+		await get_tree().process_frame
+	_discard_cut_pipeline()
+	var retired: Array = enemies.duplicate()
+	for row in retiring_enemies:
+		retired.append(row.enemy)
+	for enemy in retired:
+		if not is_instance_valid(enemy):
+			continue
+		enemy.hide()
+		enemy.process_mode = Node.PROCESS_MODE_DISABLED
+	for enemy in retired:
+		while is_instance_valid(enemy) and not enemy.mesh_work_finished():
+			await get_tree().process_frame
+		if is_instance_valid(enemy):
+			enemy.queue_free()
+			if draw_transition:
+				# Destruction happens at frame end, outside the queue_free call.
+				await get_tree().process_frame
+	retiring_enemies.clear()
+	_finish_return_to_menu()
+	if draw_transition:
+		hud.replay_title_rows(0.14)
+		await RenderingServer.frame_post_draw
+		await _fade_menu_return_cover(0.0, 0.20)
+		_menu_return_cover.hide()
+	_returning_to_menu = false
+
+
+func _fade_menu_return_cover(opacity: float, seconds: float) -> void:
+	var fade := create_tween().set_ignore_time_scale(true)
+	fade.tween_property(_menu_return_cover, "color:a", opacity, seconds).set_trans(Tween.TRANS_SINE)
+	await fade.finished
+
+
+func _finish_return_to_menu() -> void:
 	var trial_id := weapon_trial_id
 	weapon_trial_id = ""
 	_trial_finish.clear()
@@ -867,14 +945,8 @@ func _return_to_menu() -> void:
 	if series_scenery != null: series_scenery.force_series(1)
 	_restore_deployment_clearance()
 	boss_carrier = null
-	_clear_retiring_enemies()
-	if slashing:
-		_consume_strokes()
-	_discard_cut_pipeline()
 	_reset_input()
 	weapon_combat.configure(self,weapon_shop.current_weapon())
-	for enemy in enemies:
-		if is_instance_valid(enemy): enemy.queue_free()
 	enemies.clear()
 	_clear_projectiles()
 	_clear_blasts()
@@ -882,6 +954,7 @@ func _return_to_menu() -> void:
 	for effect in impact_effects:
 		if is_instance_valid(effect.node): effect.node.queue_free()
 	impact_effects.clear()
+	series_effects.clear()
 	state = "menu"
 	if is_instance_valid(title_attract): title_attract.set_active(true)
 	sword.visible = false
@@ -921,23 +994,41 @@ func _return_to_menu() -> void:
 		menu_showcase.queue_free()
 		menu_showcase = null
 	menu_prepared = true
-	if campaign != null and (trial_id.is_empty() or not campaign.assets_ready or campaign.consumed):
-		campaign.prepare_new_run(false)
-	audio.set_runner_motion(0.0,0.0,false,0.0)
-	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	if campaign != null:
+		if trial_id.is_empty() or not campaign.assets_ready or campaign.consumed:
+			campaign.prepare_new_run(false)
+		else:
+			campaign.refresh_prepared_mode()
 	_ui_pointer_capture_until_release = Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 	_update_hud()
 	if not trial_id.is_empty(): hud.open_weapon_store(trial_id)
 
 
-func _on_ui_feedback(_kind: StringName) -> void:
+func _on_ui_feedback(kind: StringName) -> void:
 	if is_instance_valid(audio):
-		audio.play_event("guard_release",0.32)
+		audio.play_event("ui_hover" if kind == &"focus" else "ui_click")
+
+
+func _sync_music() -> void:
+	match state:
+		"menu":
+			audio.set_music("title" if hud.has_entered_title() else "gate")
+		"playing", "paused":
+			var series := int(campaign.current_series_id) if campaign.active else 1
+			var boss: bool = campaign.active and campaign.phase in ["boss", "transition"]
+			if not campaign.active:
+				boss = boss_spawned
+			audio.set_music("theme_%d_%s" % [series, "boss" if boss else "regular"], state == "paused")
+		_:
+			audio.set_music("")
 
 
 func _on_ui_action(action: StringName, value: Variant) -> void:
+	if _returning_to_menu:
+		return
 	match action:
 		&"title_enter":
+			_sync_music()
 			if state == "menu" and is_instance_valid(title_attract):
 				title_attract.begin_intro()
 		&"start":
@@ -981,14 +1072,21 @@ func _on_ui_action(action: StringName, value: Variant) -> void:
 			if state == "playing" or not (value is float or value is int): return
 			ui_settings.volume = clampf(float(value),0.0,1.0)
 			_ui_setting_changed()
+		&"slash_drag_sensitivity":
+			if state == "playing" or not (value is float or value is int) or not is_finite(float(value)): return
+			ui_settings.slash_drag_sensitivity = clampf(float(value),HudScript.SLASH_DRAG_RANGE.x,HudScript.SLASH_DRAG_RANGE.y)
+			_ui_settings_dirty = true
+			_ui_settings_save_delay = 0.35
 		&"fullscreen", &"vsync", &"msaa":
 			if state == "playing" or not value is bool: return
 			ui_settings[String(action)] = bool(value)
 			_ui_setting_changed()
-		&"cut_popups", &"adaptive_slowdown":
+		&"cut_popups", &"adaptive_slowdown", &"low_performance_mode":
 			if state == "playing" or not value is bool: return
 			ui_settings[String(action)] = value
 			if action == &"adaptive_slowdown": _reset_slash_slowdown()
+			if action == &"low_performance_mode" and state == "menu" and menu_prepared and campaign != null:
+				campaign.refresh_prepared_mode()
 			_ui_settings_dirty = true
 			_ui_settings_save_delay = 0.35
 		&"language":
@@ -1007,13 +1105,24 @@ func _quit_from_ui() -> void:
 
 func _load_ui_settings() -> void:
 	ui_settings.adaptive_slowdown = true
+	ui_settings.language = Locale.DEFAULT
+	ui_settings.slash_drag_sensitivity = 1.0
+	ui_settings.low_performance_mode = HudScript.LOW_PERFORMANCE_MODE_DEFAULT
+	var is_web := OS.has_feature("web")
+	if is_web:
+		ui_settings.fullscreen = false
+		ui_settings.msaa = false
 	if _ui_preferences_enabled and ui_settings_path.begins_with("user://"):
 		var config := ConfigFile.new()
 		if config.load(ui_settings_path) == OK:
 			var volume: Variant = config.get_value("ui","volume",1.0)
 			if volume is float or volume is int: ui_settings.volume = clampf(float(volume),0.0,1.0)
-			for key in ["fullscreen","vsync","msaa","cut_popups"]:
-				var saved: Variant = config.get_value("ui",key,true)
+			var sensitivity: Variant = config.get_value("ui","slash_drag_sensitivity",1.0)
+			if (sensitivity is float or sensitivity is int) and is_finite(float(sensitivity)):
+				ui_settings.slash_drag_sensitivity = clampf(float(sensitivity),HudScript.SLASH_DRAG_RANGE.x,HudScript.SLASH_DRAG_RANGE.y)
+			for key in ["fullscreen","vsync","msaa","cut_popups","low_performance_mode"]:
+				if is_web and key in ["fullscreen","vsync"]: continue
+				var saved: Variant = config.get_value("ui",key,ui_settings[key])
 				if saved is bool: ui_settings[key] = saved
 			var adaptive: Variant = config.get_value("ui","adaptive_slowdown",true)
 			if adaptive is bool: ui_settings.adaptive_slowdown = adaptive
@@ -1030,7 +1139,7 @@ func _apply_ui_settings() -> void:
 		AudioServer.set_bus_mute(bus,volume <= 0.001)
 		AudioServer.set_bus_volume_db(bus,linear_to_db(maxf(volume,0.0001)))
 	get_viewport().msaa_3d = Viewport.MSAA_4X if bool(ui_settings.msaa) else Viewport.MSAA_DISABLED
-	if DisplayServer.get_name() == "headless": return
+	if DisplayServer.get_name() == "headless" or OS.has_feature("web"): return
 	var mode := DisplayServer.WINDOW_MODE_FULLSCREEN if bool(ui_settings.fullscreen) else DisplayServer.WINDOW_MODE_WINDOWED
 	if DisplayServer.window_get_mode() != mode:
 		DisplayServer.window_set_mode(mode)
@@ -1053,9 +1162,20 @@ func _save_ui_settings() -> void:
 	var error := config.save(ui_settings_path)
 	if error != OK:
 		push_warning("UI preferences could not be saved: "+error_string(error))
+	elif OS.has_feature("web"):
+		JavaScriptBridge.force_fs_sync()
 
 
 func _process(delta: float) -> void:
+	if _returning_to_menu and state != "menu":
+		return
+	_sync_music()
+	audio.set_held_active(state == "playing" and slashing)
+	if OS.has_feature("web") and not touch_mode:
+		var pointer_locked := state == "playing" and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+		if not pointer_locked and _web_pointer_locked and state == "playing":
+			_pause_game()
+		_web_pointer_locked = pointer_locked
 	var now := Time.get_ticks_usec()
 	var frame_time := float(now - _last_process_usec) / 1000000.0 if _last_process_usec != 0 else delta
 	_last_process_usec = now
@@ -1078,6 +1198,9 @@ func _process(delta: float) -> void:
 	message_timer = maxf(0.0, message_timer - delta)
 	var guard_prediction: Dictionary = {}
 	if state == "playing":
+		if OS.has_feature("web") and not touch_mode and not _web_pointer_locked:
+			_update_hud()
+			return
 		if not _service_cut_pipeline():
 			# Settlement owns the hit pose until all earlier cuts have applied.
 			# The hilt can still follow the cursor while the world is waiting.
@@ -1334,7 +1457,12 @@ func _consume_strokes(defer_work: bool = true) -> void:
 	last_blade_frames = frames
 	sword.set_grip_motion(points[-1], blade_direction, distance, view_size)
 	slash_energy = maxf(slash_energy, clampf(distance / 70.0, 0.15, 1.0))
-	_cut_path(cut_points, true, -1.0, defer_work)
+	var partner := PackedVector2Array()
+	if sword.has_dual_held_blades():
+		partner.resize(cut_points.size())
+		for index in range(cut_points.size()):
+			partner[index] = view_size - cut_points[index]
+	_cut_path(cut_points, true, -1.0, defer_work, Callable(), 0, false, partner)
 	last_path = points
 
 
@@ -1397,14 +1525,23 @@ func _short_slash() -> void:
 	# a hit-stop starts synchronously inside the cut callback. Each independent
 	# press advances the style immediately; fast clicks are never discarded.
 	var path: PackedVector2Array = sword.get_light_slash_cut_path(get_viewport().get_visible_rect().size)
-	last_light_slash = {"index": quick_slash_style, "id": definition.id, "name": definition.name, "swing": swing, "path": path, "time": real_clock}
+	var long_light: bool = weapon_combat.family == "long"
+	var power := LONG_LIGHT_POWER_BASE + float(gear) * LONG_LIGHT_POWER_PER_GEAR if long_light else 0.75 + float(gear) * 0.35
+	last_light_slash = {"index": quick_slash_style, "id": definition.id, "name": definition.name, "swing": swing, "path": path, "time": real_clock, "power":power}
 	combat_stats["light_slashes"] = int(combat_stats.get("light_slashes", 0)) + 1
 	_record_combat("light_slash", null, {"style": quick_slash_style, "style_id": definition.id})
 	var tutorial_press := 0
 	if _tutorial_active():
 		tutorial_press = quick_slash_index
 		tutorial.observe_light_press(tutorial_press)
-	_cut_path(path, false, -1.0, true,Callable(),tutorial_press)
+	_cut_path(path, false, power, true, _finish_long_light if long_light else Callable(), tutorial_press)
+
+
+func _finish_long_light(hit: bool) -> void:
+	if not hit: return
+	shake = maxf(shake, 0.50)
+	hit_stop = maxf(hit_stop, 0.034)
+	_cut_feedback_force = maxf(_cut_feedback_force, 0.82)
 
 
 func _heavy_slash(direction: Vector2, charge: float) -> void:
@@ -1414,7 +1551,7 @@ func _heavy_slash(direction: Vector2, charge: float) -> void:
 	impact_direction = direction
 	slash_energy = lerpf(0.7,1.0,swing_power)
 	var path: PackedVector2Array = sword.get_light_slash_cut_path(get_viewport().get_visible_rect().size)
-	_cut_path(path,false,power,true,_finish_heavy_slash.bind(path,charge,swing_power,power))
+	_cut_path(path,false,power,true,_finish_heavy_slash.bind(path,charge,swing_power,power),0,swing_power >= HEAVY_ARMOR_BREAK_CHARGE)
 
 
 func _finish_heavy_slash(hit: bool, path: PackedVector2Array, charge: float, swing_power: float, power: float) -> void:
@@ -1522,7 +1659,9 @@ func _cut(from: Vector2, to: Vector2, continuous: bool) -> void:
 	_cut_path(PackedVector2Array([from, to]), continuous)
 
 
-func _cut_path(points: PackedVector2Array, continuous: bool, attack_power: float = -1.0, defer_work: bool = false, completed: Callable = Callable(), tutorial_press: int = 0) -> void:
+func _cut_path(points: PackedVector2Array, continuous: bool, attack_power: float = -1.0, defer_work: bool = false,
+		completed: Callable = Callable(), tutorial_press: int = 0, break_compact_armor: bool = false,
+		partner: PackedVector2Array = PackedVector2Array()) -> void:
 	if points.size() < 2:
 		if completed.is_valid(): completed.call(false)
 		return
@@ -1536,6 +1675,13 @@ func _cut_path(points: PackedVector2Array, continuous: bool, attack_power: float
 	stroke_alpha = 1.0
 	var power: float = attack_power if attack_power >= 0.0 else 0.75+float(gear)*0.35
 	var cut := {"points":points.duplicate(),"continuous":continuous,"power":power,"direction":impact_direction,"completed":completed}
+	cut.break_compact_armor = break_compact_armor
+	if partner.size() >= 2:
+		blade_paths.append(partner)
+		var combined: PackedVector2Array = cut.points
+		combined.append_array(partner)
+		cut.points = combined
+		cut.skip_segment = points.size() - 1
 	cut.slash_session = _slash_session if continuous and slashing else 0
 	cut.gesture_time = real_clock
 	if _tutorial_active():
@@ -1567,20 +1713,23 @@ func _start_cut_batch(cut: Dictionary) -> bool:
 		return false
 	var batch := CutBatch.new()
 	var prepared: Dictionary = {}
-	var has_hollow_mesh := false
+	var needs_budgeted_mesh := false
+	var break_compact_armor := bool(cut.get("break_compact_armor",false))
+	var skip_segment := int(cut.get("skip_segment",-1))
 	for actor in targets:
-		var selection: EnemyScript.BodyCutWork = actor.prepare_body_cut(camera, cut.points, cut.power)
+		var selection: EnemyScript.BodyCutWork = actor.prepare_body_cut(camera, cut.points, cut.power, skip_segment)
 		if selection == null:
 			continue
 		var job := CutTarget.new()
 		job.selection = selection
-		job.topology = actor.prepare_cut_topology()
+		job.topology = actor.prepare_cut_topology(break_compact_armor)
 		job.revision = actor._material_revision
 		prepared[actor] = job
-		has_hollow_mesh = has_hollow_mesh or actor._hollow_intact_parts != 0
-	# Opening a sealed hollow part can require its first full surface rebuild.
-	# A single such target benefits from the same budgeted presentation path.
-	if prepared.is_empty() or (prepared.size() < 2 and not has_hollow_mesh):
+		var large_compact: bool = actor.low_performance_model and actor._live_indices.size() >= COMPACT_ASYNC_MIN_CELLS
+		needs_budgeted_mesh = needs_budgeted_mesh or actor._hollow_intact_parts != 0 or large_compact
+	# A sealed hull or a large coarse model can still need several mesh
+	# uploads after one cut. Spread those uploads even for a single target.
+	if prepared.is_empty() or (prepared.size() < 2 and not needs_budgeted_mesh):
 		return false
 	var ordered: Array = prepared.values()
 	var shard_counts := PackedInt32Array()
@@ -1697,7 +1846,12 @@ func _resolve_cut(cut: Dictionary) -> void:
 	if not cut.has("targets"):
 		for actor in _cut_targets():
 			hit = _resolve_cut_target(actor,cut,null) or hit
-	if _cut_projectiles_on_path(cut.points): hit = true
+	var skip_segment := int(cut.get("skip_segment",-1))
+	var points: PackedVector2Array = cut.points
+	if skip_segment < 0:
+		if _cut_projectiles_on_path(points): hit = true
+	else:
+		if _cut_projectiles_on_path(points.slice(0, skip_segment + 1), points.slice(skip_segment + 1)): hit = true
 	if hit and not reported_hit: _record_cut_feedback(cut.continuous,cut.gesture_time)
 	impact_direction = latest_direction
 	if cut.completed.is_valid(): cut.completed.call(hit)
@@ -1711,29 +1865,32 @@ func _resolve_cut_target(enemy: Node3D, cut: Dictionary, job: CutTarget) -> bool
 	var had_held_fx: bool = enemy.has_meta("held_cut_fx")
 	var previous_held_fx: Variant = enemy.get_meta("held_cut_fx",false)
 	enemy.set_meta("held_cut_fx",cut.continuous)
+	var break_compact_armor := bool(cut.get("break_compact_armor",false))
+	var skip_segment := int(cut.get("skip_segment",-1))
 	var result: Dictionary
 	if job != null and job.revision == enemy._material_revision and job.selection.matches_pose(enemy, camera):
 		enemy.begin_budgeted_mesh_update()
-		result = enemy._cut_shape(camera, cut.points, cut.power, [], job.selection, job.topology)
+		result = enemy._cut_shape(camera, cut.points, cut.power, [], job.selection, job.topology, break_compact_armor, skip_segment)
 		enemy.end_budgeted_mesh_update()
 		if enemy.has_budgeted_mesh_update() and not _cut_mesh_owners.has(enemy):
 			_cut_mesh_owners.append(enemy)
 	else:
-		result = enemy.cut_path(camera, cut.points, cut.power)
+		result = enemy.cut_path(camera, cut.points, cut.power, break_compact_armor, skip_segment)
 	if had_held_fx:
 		enemy.set_meta("held_cut_fx",previous_held_fx)
 	else:
 		enemy.remove_meta("held_cut_fx")
 	var removed := int(result.get("removed",0))
-	if removed == 0: return false
-	if cut.continuous: _add_cut_popup(removed,cut.slash_session)
+	if removed == 0 and not (enemy.low_performance_model and bool(result.get("contact",false))): return false
+	if removed > 0 and cut.continuous: _add_cut_popup(removed,cut.slash_session)
 	if _tutorial_active(): tutorial.observe_cut(enemy,cut)
-	enemy.set_meta("last_cut", real_clock)
-	if enemy.dead: enemy.set_meta("dead_time", 0.0)
+	if removed > 0:
+		enemy.set_meta("last_cut", real_clock)
+		if enemy.dead: enemy.set_meta("dead_time", 0.0)
 	return true
 
 
-func _cut_projectiles_on_path(points: PackedVector2Array) -> bool:
+func _cut_projectiles_on_path(points: PackedVector2Array, partner: PackedVector2Array = PackedVector2Array()) -> bool:
 	var hit := false
 	# A returned blast can remove several other shots. Keep this gesture's
 	# identities stable rather than iterating indices into a shrinking array.
@@ -1743,7 +1900,7 @@ func _cut_projectiles_on_path(points: PackedVector2Array) -> bool:
 		if index < 0: continue
 		if camera.is_position_behind(node.global_position) or node.position.z < PLAYER_CUT_MIN_Z:
 			continue
-		if node.intersects_path(camera, points):
+		if node.intersects_path(camera, points) or (not partner.is_empty() and node.intersects_path(camera, partner)):
 			_cut_projectile(index)
 			hit = true
 	return hit
@@ -1788,6 +1945,8 @@ func _feedback_contact(point: Vector3, strength: float, kind: String = "hit") ->
 
 func _clear_sheath_alert() -> void:
 	_sheath_breath_age = 0.0
+	if is_instance_valid(audio):
+		audio.set_threat_warning(0.0)
 	if is_instance_valid(sword):
 		sword.set_sheath_alert(0.0)
 
@@ -1820,6 +1979,7 @@ func _update_sheath_alert(real_delta: float, world_delta: float, guard_contact: 
 		_sheath_breath_age = 0.0
 	var urgency := 1.0-smoothstep(SHEATH_ALERT_PEAK_LEAD,SHEATH_ALERT_LEAD,contact_time)
 	sword.set_sheath_alert(lerpf(breathing,2.0,urgency))
+	audio.set_threat_warning(urgency if not guard_active and victory_timer < 0.0 else 0.0)
 
 
 func _sheath_melee_contact_time(enemy: Node3D, horizon: float) -> float:
@@ -2021,6 +2181,7 @@ func _hurt(amount: int = 1, source: String = "contact", enemy: Node3D = null) ->
 	_record_combat("hurt", enemy, {"source": source, "amount": amount})
 	hurt_flash = 0.70
 	shake = 0.75
+	audio.set_threat_warning(0.0)
 	audio.play_event("hurt")
 	_spawn_impact(Vector3(0, 1.5, -1.5), "hurt", 0.65)
 	if health <= 0:
@@ -2038,6 +2199,9 @@ func _earn_weapon_currency(enemy: Node3D) -> void:
 	var amount := 35 if enemy == boss_enemy or bool(enemy.get_meta("campaign_boss_unit",false)) else 10
 	weapon_shop.earn(amount)
 	_run_currency += amount
+	if OS.has_feature("web"):
+		# Closing or refreshing a browser tab may skip the end-of-run callbacks.
+		_flush_weapon_currency()
 
 
 func _flush_weapon_currency() -> void:
@@ -2052,7 +2216,8 @@ func _finish(won: bool) -> void:
 	_record_combat(state)
 	_reset_input()
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-	audio.play_event("win" if won else "lose")
+	_sync_music()
+	audio.play_event("ui_end")
 
 
 func _notice(text: String, duration: float = 1.5) -> void:
@@ -2183,7 +2348,7 @@ func _spawn_enemy(kind: String, lane: int, z_position: float) -> Node3D:
 		return null
 	var enemy = EnemyScript.new()
 	enemy_root.add_child(enemy)
-	enemy.configure(kind, lane)
+	enemy.configure(kind,lane,-1,run_low_performance_mode)
 	var x_position: float = LANES[clampi(lane, 0, 3)]
 	if kind == "tank":
 		x_position += 1.0
@@ -3098,6 +3263,8 @@ func _spawn_projectile(origin: Vector3, kind: String, source: Node3D = null, aim
 	node.advance(0.00001, velocity)
 	projectiles.append({"node":node, "velocity":velocity, "kind":kind, "source":source, "reflected":false, "age":0.0})
 	_record_combat("projectile_spawn", source, {"projectile_kind":kind})
+	if state == "playing" and kind not in ["shock", "sword_wave", "electric_wave"]:
+		audio.play_event("projectile_flight")
 	return node
 
 
@@ -3347,7 +3514,7 @@ func _apply_projectile_explosion(payload: Dictionary) -> void:
 	var reflected: bool = bool(payload.friendly)
 	var strength := 1.35 if kind == "missile" else (1.20 if kind == "mine" else (1.0 if kind == "shock" else 0.75))
 	_spawn_blast(point,strength,reflected)
-	audio.play_event("explosion_reflected" if reflected else "explosion",strength)
+	audio.play_event(("missile_explosion_reflected" if reflected else "missile_explosion") if kind == "missile" else ("explosion_reflected" if reflected else "explosion"),strength)
 	combat_stats["projectile_explosions"] = int(combat_stats.get("projectile_explosions",0))+1
 	var radius: float = float(REFLECTED_BLAST_RADII.get(kind,0.90)) if reflected else 0.0
 	var hit_count := 0
@@ -3697,6 +3864,7 @@ func _update_hud(guard_prediction: Dictionary = {}) -> void:
 		"boss": boss_spawned, "practice": practice,
 		"invincible": invincible,
 		"training": training,"targets":_passive_targets() if state == "playing" and guard_prediction.is_empty() else [],"cut_serial": cut_serial,
+		"awaiting_pointer_lock": OS.has_feature("web") and state == "playing" and not touch_mode and not _web_pointer_locked,
 		"guard_targets":guard_prediction.get("targets",[]),"cut_total":cut_total,"cut_feedback_serial":cut_total,
 		"cut_feedback_kind":_cut_feedback_kind,"cut_feedback_force":_cut_feedback_force,
 		"slash_stamp_session":_slash_stamp_session if slashing and _slash_stamp_session == _slash_session else 0,
@@ -4227,11 +4395,25 @@ func _build_interface() -> void:
 	touch_controls = TouchScript.new()
 	layer.add_child(touch_controls)
 	touch_controls.configure(self, touch_mode)
+	_menu_return_cover = ColorRect.new()
+	_menu_return_cover.name = "MenuReturnCover"
+	_menu_return_cover.color = Color(0.039, 0.024, 0.032, 0.0)
+	_menu_return_cover.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(_menu_return_cover)
+	_menu_return_cover.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_menu_return_cover.hide()
 	sword = SwordScript.new()
 	camera.add_child(sword)
 	audio = AudioScript.new()
 	add_child(audio)
 	sword.animation_event.connect(_on_weapon_animation_event)
+	sword.held_blade_motion.connect(_on_held_blade_motion)
+
+
+func _on_held_blade_motion(viewport_heights: float) -> void:
+	if state == "playing" and slashing:
+		audio.set_held_active(true)
+		audio.add_held_motion(viewport_heights)
 
 
 func _on_weapon_animation_event(event: StringName, intensity: float) -> void:

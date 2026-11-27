@@ -70,7 +70,7 @@ class SeriesOcclusionWork extends RefCounted:
 
 	func select() -> PackedInt32Array:
 		var columns := column_offsets.size() - 1
-		if candidate_indices.size() < 64 or columns < 8:
+		if OS.has_feature("web") or candidate_indices.size() < 64 or columns < 8:
 			return _select_columns(0, columns)
 		var desired_chunks := mini(8, maxi(1, OS.get_processor_count() - 2))
 		# Keep each result in its own RefCounted job. Input arrays and the job
@@ -371,6 +371,7 @@ const MotionScript = preload("res://scripts/enemy_motion.gd")
 const ArchetypesScript = preload("res://scripts/enemy_archetypes.gd")
 const CarrierScript = preload("res://scripts/carrier_archetype.gd")
 const SeriesScript = preload("res://scripts/series_archetypes.gd")
+const CompactVoxels = preload("res://scripts/compact_enemy_voxels.gd")
 const SERIES_ID := "SERIES_01"
 const SERIES_LABEL := "第一系列"
 const PART_COUNT := 10
@@ -386,6 +387,8 @@ const BOSS_LEFT_REACTOR_TAG := 8
 const BOSS_RIGHT_REACTOR_TAG := 16
 enum { MESH_QUEUE_EMPTY, MESH_WAITING, MESH_PROGRESS }
 const ENTRY_MATERIAL_DIVISOR := 4
+const COMPACT_CUT_CONTACTS := 2
+const COMPACT_BLADE_BAND := 0.80
 const BOSS_REACTOR_POINTS: Array[Vector3] = [Vector3(-1.08,3.04,-0.65),Vector3(1.08,3.04,-0.65)]
 const DIRECTIONS: Array[Vector3i] = [
 	Vector3i(1, 0, 0), Vector3i(-1, 0, 0),
@@ -406,6 +409,7 @@ static var _prop_sphere_meshes: Dictionary = {}
 static var _shared_slasher_blade: ArrayMesh
 
 var enemy_kind := "normal"
+var low_performance_model := false
 var resolved := false
 var dead := false
 var attack_done := 0
@@ -506,20 +510,22 @@ var _entry_visibility_props: Array[Dictionary] = []
 var _entry_visibility_fragment_material: Material
 
 
-static func prewarm_normal_model() -> void:
-	prewarm_models(["normal"])
+static func prewarm_normal_model(low_performance: bool = false) -> void:
+	prewarm_models(["normal"], low_performance)
 
 
-static func prewarm_models(kinds: Array) -> void:
+static func prewarm_models(kinds: Array, low_performance: bool = false) -> void:
 	# One data-only holder, never inserted into the scene tree: no arm, weapon
 	# or debris nodes are constructed, and the holder is freed immediately.
 	for kind in kinds:
+		var compact: bool = low_performance and kind not in ["barrier", "beam"]
 		for variant in range(3 if kind in ["barrier","beam"] else 1):
-			var template_key := _model_template_key(kind,variant)
+			var template_key := _model_template_key(kind, variant, compact)
 			if _body_templates.has(template_key):
 				continue
 			var baker = load("res://scripts/voxel_enemy.gd").new()
 			baker.enemy_kind = kind
+			baker.low_performance_model = compact
 			baker.construct_variant = variant
 			baker._set_model_dimensions(kind)
 			baker._build_voxel_data()
@@ -538,11 +544,12 @@ static func prewarm_models(kinds: Array) -> void:
 			baker.free()
 
 
-static func _model_template_key(kind: String, variant: int) -> String:
-	return "%s:%d" % [kind,posmod(variant,3)] if kind in ["barrier","beam"] else kind
+static func _model_template_key(kind: String, variant: int, compact: bool = false) -> String:
+	if kind in ["barrier","beam"]: return "%s:%d" % [kind,posmod(variant,3)]
+	return kind + ":compact" if compact else kind
 
 
-func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
+func configure(kind: String, lane: int = 0, variant: int = -1, low_performance: bool = false) -> void:
 	_discard_body_mesh_jobs()
 	_material_revision += 1
 	_reinforced_wear.clear()
@@ -559,6 +566,7 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 		if child.get_meta("voxel_piece", false) or child.get_meta("cut_chip", false) or child.get_meta("cut_particle_batch", false):
 			child.queue_free()
 	enemy_kind = kind
+	low_performance_model = low_performance and not _is_construct()
 	set_meta("enemy_series",SERIES_ID)
 	set_meta("enemy_series_label",SERIES_LABEL)
 	_series_integrity = {}
@@ -587,7 +595,7 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 	_walk_weight = 1.0
 	_rng.randomize()
 	_set_model_dimensions(kind)
-	var template_key := _model_template_key(kind,construct_variant)
+	var template_key := _model_template_key(kind, construct_variant, low_performance_model)
 	var cached := _body_templates.has(template_key)
 	_initial_meshes.clear()
 	_initial_mesh_cell_counts = PackedInt32Array()
@@ -601,6 +609,8 @@ func configure(kind: String, lane: int = 0, variant: int = -1) -> void:
 	_mesh_full_dirty_mask = 0
 	if cached:
 		var template: Dictionary = _body_templates[template_key]
+		_dimensions = template.dimensions
+		_cell = template.cell
 		# Only occupancy and the compacted live list are writable per actor.
 		# Authored tags, poses, neighbours and columns are never changed by cuts.
 		_voxels = template.voxels.duplicate()
@@ -717,12 +727,22 @@ func _build_voxel_data() -> void:
 	var armored_series: bool = new_series and bool(SeriesScript.info(enemy_kind).armored)
 	if new_series: _part_ids = _series_authored_parts
 	else: _part_ids.resize(_voxels.size())
-	var hollow_target := int(HOLLOW_VOXEL_TARGETS.get(enemy_kind,0))
+	if low_performance_model:
+		if not new_series:
+			for index in range(_voxels.size()):
+				if _voxels[index] != 0: _part_ids[index] = _classify_part_index(index)
+		var compact := CompactVoxels.reduce(_dimensions, _voxels, _tags, _part_ids, PART_COUNT, _body_palette().size())
+		_dimensions = compact.dimensions
+		_cell *= CompactVoxels.SCALE
+		_voxels = compact.voxels
+		_tags = compact.tags
+		_part_ids = compact.parts
+	var hollow_target := 0 if low_performance_model else int(HOLLOW_VOXEL_TARGETS.get(enemy_kind,0))
 	_cell_points.resize(_voxels.size())
 	for index in range(_voxels.size()):
 		if fine_grid and _voxels[index] == 0:
 			continue
-		if not new_series: _part_ids[index] = _classify_part_index(index)
+		if not new_series and not low_performance_model: _part_ids[index] = _classify_part_index(index)
 		var coordinate := _coords(index)
 		_cell_points[index] = _point(coordinate.x, coordinate.y, coordinate.z)
 		if _voxels[index] != 0:
@@ -921,7 +941,7 @@ func _build_body_cell_blocks() -> void:
 
 
 func _uses_fine_grid() -> bool:
-	return SeriesScript.supports(enemy_kind) or ArchetypesScript.supports(enemy_kind) or enemy_kind in ["normal", "tank", "ranged", "boss", "drone", "missile_drone", "barrier", "beam", "boss_carrier"]
+	return low_performance_model or SeriesScript.supports(enemy_kind) or ArchetypesScript.supports(enemy_kind) or enemy_kind in ["normal", "tank", "ranged", "boss", "drone", "missile_drone", "barrier", "beam", "boss_carrier"]
 
 
 func _is_flying() -> bool:
@@ -938,7 +958,7 @@ func _make_template(meshes: Array) -> Dictionary:
 	var counts := PackedInt32Array()
 	counts.resize(PART_COUNT)
 	for index in _live_indices: counts[_part_ids[index]] += 1
-	var result := {"voxels":_voxels.duplicate(), "tags":_tags, "live":_live_indices.duplicate(), "parts":_part_ids, "points":_cell_points, "neighbors":_fine_neighbors, "hands":_hand_candidates, "columns":_depth_columns, "column_batches":_depth_column_batches, "body_cell_blocks":_body_cell_blocks, "core":_core_point, "meshes":meshes, "mesh_cell_counts":counts}
+	var result := {"voxels":_voxels.duplicate(), "tags":_tags, "live":_live_indices.duplicate(), "parts":_part_ids, "points":_cell_points, "neighbors":_fine_neighbors, "hands":_hand_candidates, "columns":_depth_columns, "column_batches":_depth_column_batches, "body_cell_blocks":_body_cell_blocks, "core":_core_point, "meshes":meshes, "mesh_cell_counts":counts, "dimensions":_dimensions, "cell":_cell}
 	if not _reinforced_cells.is_empty():
 		result["reinforced_cells"] = _reinforced_cells
 		result["hollow_intact_parts"] = _hollow_intact_parts
@@ -1089,7 +1109,8 @@ func _refresh_series_integrity(groups: Array[Dictionary]) -> void:
 				var part := int(_part_ids[index])
 				if not remote_parts.has(part): continue
 				var support: int = remote_parts[part]
-				if not loaded[support] and AABB(supports[support].load_bounds).has_point(_cell_points[index]):
+				var padding := _cell * 0.5 if low_performance_model else 0.0
+				if not loaded[support] and AABB(supports[support].load_bounds).grow(padding).has_point(_cell_points[index]):
 					loaded[support] = true
 					_series_support_witnesses.append(index)
 					pending_remote -= 1
@@ -1274,14 +1295,15 @@ func _scan_emitter_intact(part: int) -> bool:
 	if ArchetypesScript.supports(enemy_kind): return ArchetypesScript.emitter_intact(self,part)
 	# Only surviving forward launch hardware counts. A rear wing stump must
 	# not keep firing after its actual gun / launch mouth has been sliced off.
+	var padding := _cell * 0.5 if low_performance_model else 0.0
 	for index in _live_indices:
 		if _voxels[index] == 0 or _part_ids[index] != part:
 			continue
 		var point: Vector3 = _cell_points[index]
 		if enemy_kind == "drone":
-			if absf(point.x) < 0.13 and absf(point.y-1.98) < 0.10 and point.z > 0.26:
+			if absf(point.x) < 0.13 + padding and absf(point.y-1.98) < 0.10 + padding and point.z + padding > 0.26:
 				return true
-		elif absf(absf(point.x)-1.08) < 0.22 and absf(point.y-2.12) < 0.20 and point.z > 0.37:
+		elif absf(absf(point.x)-1.08) < 0.22 + padding and absf(point.y-2.12) < 0.20 + padding and point.z + padding > 0.37:
 			return true
 	return false
 
@@ -1916,13 +1938,14 @@ func _index_hand_candidates() -> void:
 	var high := {"normal":1.39,"tank":1.38,"boss":2.38,"ranged":1.98}[enemy_kind] as float
 	var reach := {"normal":0.49,"tank":1.12,"boss":2.25,"ranged":0.40}[enemy_kind] as float
 	var forward := 0.10 if enemy_kind == "normal" else 0.04
+	var padding := _cell * 0.5 if low_performance_model else 0.0
 	for index in _live_indices:
 		var part: int = _part_ids[index]
 		var point: Vector3 = _cell_points[index]
 		if enemy_kind == "ranged" and part == 1:
-			if absf(point.x-0.37) <= 0.11 and absf(point.y-1.83) <= 0.10 and absf(point.z-0.44) <= 0.13:
+			if absf(point.x-0.37) <= 0.11 + padding and absf(point.y-1.83) <= 0.10 + padding and absf(point.z-0.44) <= 0.13 + padding:
 				_hand_candidates[part].append(index)
-		elif point.y >= low and point.y <= high and absf(point.x) > reach and point.z > forward:
+		elif point.y >= low - padding and point.y <= high + padding and absf(point.x) + padding > reach and point.z + padding > forward:
 			_hand_candidates[part].append(index)
 
 
@@ -2082,8 +2105,9 @@ func cut_screen(camera: Camera3D, from: Vector2, to: Vector2, power: float = 1.0
 	return cut_path(camera, PackedVector2Array([from, to]), power)
 
 
-func cut_path(camera: Camera3D, points: PackedVector2Array, power: float = 1.0) -> Dictionary:
-	return _cut_shape(camera, points, power)
+func cut_path(camera: Camera3D, points: PackedVector2Array, power: float = 1.0,
+		break_compact_armor: bool = false, skip_segment: int = -1) -> Dictionary:
+	return _cut_shape(camera, points, power, [], null, null, break_compact_armor, skip_segment)
 
 
 func cut_blade_sweep(camera: Camera3D, frames: Array, power: float = 1.0) -> Dictionary:
@@ -2092,7 +2116,9 @@ func cut_blade_sweep(camera: Camera3D, frames: Array, power: float = 1.0) -> Dic
 	return _cut_shape(camera, DebrisScript.blade_motion_points(frames), power, frames)
 
 
-func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = [], prepared: BodyCutWork = null, topology: CutTopology = null) -> Dictionary:
+func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = [],
+		prepared: BodyCutWork = null, topology: CutTopology = null, break_compact_armor: bool = false,
+		skip_segment: int = -1) -> Dictionary:
 	if not _configured or points.size() < 2:
 		return {"removed": 0, "killed": false}
 	var start_time := Time.get_ticks_usec()
@@ -2100,16 +2126,16 @@ func _cut_shape(camera: Camera3D, points: PackedVector2Array, power: float, blad
 	# Capture the list before this cut: freshly separated pieces must not be cut twice.
 	for child in get_children():
 		if child.get_meta("voxel_piece", false) and not child.is_queued_for_deletion():
-			var result: Dictionary = child.cut_path(camera, points, power) if blade_frames.is_empty() else child.cut_blade_sweep(camera, blade_frames, power)
+			var result: Dictionary = child.cut_path(camera, points, power, skip_segment) if blade_frames.is_empty() else child.cut_blade_sweep(camera, blade_frames, power)
 			fragment_removed += int(result.get("removed", 0))
 	var body_result: Dictionary
 	if prepared == null:
-		body_result = _cut_body(camera, points, power, blade_frames)
+		body_result = _cut_body(camera, points, power, blade_frames, break_compact_armor, skip_segment)
 	else:
 		var selected := _entry_material_budget(prepared.cut_indices, prepared.camera_origin, false)
 		body_result = {"removed": 0, "killed": false}
 		if not selected.is_empty():
-			body_result = _apply_material_cut(selected, prepared.stroke, camera, start_time, topology)
+			body_result = _apply_material_cut(selected, prepared.stroke, camera, start_time, topology, break_compact_armor)
 	var total_removed: int = int(body_result.get("removed", 0)) + fragment_removed
 	if fragment_removed > 0 and int(body_result.get("removed", 0)) == 0:
 		cut_count += 1
@@ -2224,29 +2250,45 @@ func cut_wave(sweep: Transform3D, limits: AABB, stroke: Vector2) -> Dictionary:
 	var inverse := sweep.affine_inverse()
 	var poses: Array[Transform3D] = []
 	var relevant: Array[bool] = []
+	var compact_extents := PackedVector3Array()
 	for part in range(PART_COUNT):
 		var pose := inverse*global_transform*_part_pose(part)
 		poses.append(pose)
 		relevant.append(_mesh_cell_counts[part] > 0 and limits.intersects(pose*_part_body_bounds(part)))
+		if low_performance_model:
+			compact_extents.append((pose.basis.x.abs() + pose.basis.y.abs() + pose.basis.z.abs()) * (_cell * 0.5))
 	if not relevant.has(true):
 		return {"removed":0}
 	var removed := PackedInt32Array()
 	var half_span := limits.size.x*0.5
 	var half_height := limits.size.y*0.5
+	var mid_depth := limits.position.z + limits.size.z * 0.5
 	for index in _live_indices:
 		var part: int = _part_ids[index]
 		if _voxels[index] == 0 or not relevant[part]: continue
-		var center: Vector3 = poses[part]*_cell_points[index]
-		if not limits.has_point(center): continue
-		var across := center.x/half_span
-		if absf(center.y) > half_height*sqrt(maxf(0.0,1.0-across*across)): continue
+		var sample: Vector3 = poses[part]*_cell_points[index]
+		if low_performance_model:
+			# A thin wave can pass between the centres of the wider low-mode
+			# cells. Test their bounds in the wave's axes before cutting.
+			var extent := compact_extents[part]
+			sample.x = move_toward(sample.x, 0.0, extent.x)
+			sample.y = move_toward(sample.y, 0.0, extent.y)
+			sample.z = move_toward(sample.z, mid_depth, extent.z)
+		if not limits.has_point(sample): continue
+		var across := sample.x/half_span
+		if absf(sample.y) > half_height*sqrt(maxf(0.0,1.0-across*across)): continue
 		removed.append(index)
 	if removed.is_empty():
 		return {"removed":0}
 	removed = _entry_material_budget(removed,sweep.origin,true)
 	if removed.is_empty():
 		return {"removed":0,"contact":true}
-	var result := _commit_material_cut(removed,stroke,get_viewport().get_camera_3d(),start_time)
+	var camera := get_viewport().get_camera_3d()
+	var result: Dictionary
+	if low_performance_model:
+		result = _apply_material_cut(removed, stroke, camera, start_time, null, true)
+	else:
+		result = _commit_material_cut(removed, stroke, camera, start_time)
 	result.contact = true
 	return result
 
@@ -2304,18 +2346,19 @@ func _segment_box_fraction(from: Vector3, to: Vector3, bounds: AABB) -> float:
 	return enter
 
 
-func prepare_body_cut(camera: Camera3D, points: PackedVector2Array, power: float) -> BodyCutWork:
+func prepare_body_cut(camera: Camera3D, points: PackedVector2Array, power: float, skip_segment: int = -1) -> BodyCutWork:
 	if not _configured or points.size() < 2:
 		return null
 	var aim_point := get_aim_point()
 	var rig_x := _rig.global_basis.x
-	var cell_screen := camera.unproject_position(aim_point + rig_x * _cell)
-	var core_screen := camera.unproject_position(aim_point)
-	var band := maxf(3.5, cell_screen.distance_to(core_screen) * (0.75 + power * 0.18))
+	var band := _body_cut_band(camera, aim_point, rig_x, power)
 	var bounds := get_screen_bounds(camera).grow(band * 1.5)
 	var segments := PackedInt32Array()
 	var stroke := Vector2.ZERO
 	for segment in range(points.size() - 1):
+		# The primary and mirrored blade paths share a point buffer for one cut.
+		# No blade motion connects the end of the first path to the second.
+		if segment == skip_segment: continue
 		if _segment_overlaps_rect(points[segment], points[segment + 1], bounds):
 			segments.append(segment)
 		var direction := points[segment + 1] - points[segment]
@@ -2353,37 +2396,45 @@ func _body_cut_armored() -> bool:
 	return enemy_kind in ["tank", "boss", "shield_drone", "boss_carrier"]
 
 
+func _body_cut_band(camera: Camera3D, aim_point: Vector3, rig_x: Vector3, power: float) -> float:
+	# Keep the blade corridor tight around the same target point, with enough
+	# reach to cross the faces of the wider cells in the lower-density model.
+	var sample_width := _cell * (COMPACT_BLADE_BAND if low_performance_model else 1.0)
+	var screen_width := camera.unproject_position(aim_point + rig_x * sample_width).distance_to(camera.unproject_position(aim_point))
+	return maxf(3.5, screen_width * (0.75 + power * 0.18))
+
+
 func _body_cut_depth(power: float, armored: bool) -> int:
+	var depth := _dimensions.z
 	match enemy_kind:
 		"shield_drone":
-			return clampi(int(floor(power * 2.0)), 2, _dimensions.z)
+			depth = maxi(2, floori(power * 2.0))
 		"tank":
-			return clampi(int(floor(power * 1.40)), 1, _dimensions.z)
+			depth = maxi(1, floori(power * 1.40))
 		"boss":
-			return clampi(int(floor(power * 1.25)), 1, _dimensions.z)
+			depth = maxi(1, floori(power * 1.25))
 		"boss_carrier":
-			return clampi(int(floor(power * 1.60)), 1, _dimensions.z)
-	if armored and SeriesScript.supports(enemy_kind):
-		return clampi(int(floor(power * 1.40)), 1, _dimensions.z)
-	return _dimensions.z
+			depth = maxi(1, floori(power * 1.60))
+		_:
+			if armored and SeriesScript.supports(enemy_kind): depth = maxi(1, floori(power * 1.40))
+	if low_performance_model and armored:
+		depth = ceili(float(depth) / CompactVoxels.SCALE)
+	return mini(depth, _dimensions.z)
 
 
-func _cut_body(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = []) -> Dictionary:
+func _cut_body(camera: Camera3D, points: PackedVector2Array, power: float, blade_frames: Array = [],
+		break_compact_armor: bool = false, skip_segment: int = -1) -> Dictionary:
 	if points.size() < 2:
 		return {"removed": 0, "killed": false}
 	var start_time: int = Time.get_ticks_usec()
 	var aim_point := get_aim_point()
-	# Both samples must use the same aim origin. Boss ports can switch after
-	# a reactor is lost; comparing a central sample with an offset port would
-	# accidentally turn their metre-wide separation into the blade's width.
-	var cell_screen: Vector2 = camera.unproject_position(aim_point+_rig.global_basis.x*_cell)
-	var core_screen: Vector2 = camera.unproject_position(aim_point)
-	var band: float = maxf(3.5, cell_screen.distance_to(core_screen) * (0.75 + power * 0.18))
+	var band := _body_cut_band(camera, aim_point, _rig.global_basis.x, power)
 	var bounds: Rect2 = get_screen_bounds(camera).grow(band * 1.5)
 	var relevant_segments := PackedInt32Array()
 	var regions: Array[Dictionary] = []
 	if blade_frames.is_empty():
 		for segment in range(points.size() - 1):
+			if segment == skip_segment: continue
 			if _segment_overlaps_rect(points[segment], points[segment + 1], bounds):
 				relevant_segments.append(segment)
 	else:
@@ -2393,6 +2444,7 @@ func _cut_body(camera: Camera3D, points: PackedVector2Array, power: float, blade
 		return {"removed": 0, "killed": false}
 	var stroke := Vector2.ZERO
 	for segment in range(points.size() - 1):
+		if segment == skip_segment: continue
 		var direction := points[segment + 1] - points[segment]
 		if direction.length_squared() > stroke.length_squared():
 			stroke = direction
@@ -2431,6 +2483,8 @@ func _cut_body(camera: Camera3D, points: PackedVector2Array, power: float, blade
 	if cut_indices.is_empty():
 		last_cut_usec = Time.get_ticks_usec() - start_time
 		return {"removed": 0, "killed": false}
+	if break_compact_armor and low_performance_model:
+		return _apply_material_cut(cut_indices, stroke, camera, start_time, null, true)
 	return _commit_material_cut(cut_indices, stroke, camera, start_time)
 
 
@@ -2631,10 +2685,19 @@ func _commit_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera
 	return _apply_material_cut(cut_indices, stroke, camera, start_time)
 
 
-static func _split_reinforced_contact(candidates: PackedInt32Array, reinforced: PackedByteArray, wear: Dictionary, tags: PackedByteArray, support_witnesses: PackedInt32Array) -> Dictionary:
+static func _split_reinforced_contact(candidates: PackedInt32Array, reinforced: PackedByteArray, wear: Dictionary,
+		tags: PackedByteArray, support_witnesses: PackedInt32Array, compact: bool = false, break_compact_armor: bool = false) -> Dictionary:
+	if compact and break_compact_armor:
+		return {"removed":candidates, "dented":PackedInt32Array()}
 	var removed := PackedInt32Array()
 	var dented := PackedInt32Array()
 	for index in candidates:
+		if compact:
+			# Wear is attached to each surviving cell and stays local to this
+			# actor. A cut along a different line must cut its own material.
+			if int(wear.get(index, 0)) + 1 < COMPACT_CUT_CONTACTS: dented.append(index)
+			else: removed.append(index)
+			continue
 		# A shell cell next to the new cavity absorbs one hit. True weak-point
 		# tags and the current load-bearing witnesses keep their original rules.
 		if reinforced[index] != 0 and tags[index] == 0 and index not in support_witnesses and not wear.has(index):
@@ -2644,13 +2707,16 @@ static func _split_reinforced_contact(candidates: PackedInt32Array, reinforced: 
 	return {"removed":removed,"dented":dented}
 
 
-func _apply_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera: Camera3D, start_time: int, topology: CutTopology = null) -> Dictionary:
+func _apply_material_cut(cut_indices: PackedInt32Array, stroke: Vector2, camera: Camera3D, start_time: int,
+		topology: CutTopology = null, break_compact_armor: bool = false) -> Dictionary:
 	var dented := PackedInt32Array()
-	if not _reinforced_cells.is_empty():
-		var partition := topology.wear_partition if topology != null else _split_reinforced_contact(cut_indices,_reinforced_cells,_reinforced_wear,_tags,_series_support_witnesses)
+	if low_performance_model or not _reinforced_cells.is_empty():
+		var partition := topology.wear_partition if topology != null else _split_reinforced_contact(cut_indices,
+			_reinforced_cells, _reinforced_wear, _tags, _series_support_witnesses, low_performance_model, break_compact_armor)
 		cut_indices = partition.removed
 		dented = partition.dented
-		for index in dented: _reinforced_wear[index] = true
+		for index in dented:
+			_reinforced_wear[index] = int(_reinforced_wear.get(index, 0)) + 1 if low_performance_model else true
 		for index in cut_indices: _reinforced_wear.erase(index)
 		if cut_indices.is_empty():
 			return _finish_armored_contact(dented,stroke,camera,start_time)
@@ -3679,6 +3745,16 @@ func has_budgeted_mesh_update() -> bool:
 	return not _body_mesh_jobs.is_empty() or not _detached_mesh_owners.is_empty()
 
 
+func mesh_work_finished() -> bool:
+	for job in _body_mesh_jobs:
+		if not WorkerThreadPool.is_task_completed(job.task):
+			return false
+	for fragment in _detached_mesh_owners:
+		if is_instance_valid(fragment) and not fragment.initial_mesh_work_finished():
+			return false
+	return true
+
+
 func service_budgeted_mesh_update(deadline_usec: int) -> int:
 	if not has_budgeted_mesh_update():
 		return MESH_QUEUE_EMPTY
@@ -4492,10 +4568,12 @@ class CutTopology extends RefCounted:
 	var reinforced: PackedByteArray
 	var wear: Dictionary
 	var wear_partition: Dictionary
+	var compact: bool
+	var break_compact_armor: bool
 
 	func calculate(voxels: PackedByteArray, cut_indices: PackedInt32Array) -> void:
-		if not reinforced.is_empty():
-			wear_partition = VoxelEnemy._split_reinforced_contact(cut_indices,reinforced,wear,tags,support_witnesses)
+		if compact or not reinforced.is_empty():
+			wear_partition = VoxelEnemy._split_reinforced_contact(cut_indices, reinforced, wear, tags, support_witnesses, compact, break_compact_armor)
 			cut_indices = wear_partition.removed
 		if cut_indices.is_empty(): return
 		var remaining := voxels.duplicate()
@@ -4569,7 +4647,7 @@ class CutTopology extends RefCounted:
 		return piece
 
 
-func prepare_cut_topology() -> CutTopology:
+func prepare_cut_topology(break_compact_armor: bool = false) -> CutTopology:
 	if not _uses_fine_grid() or bool(get_meta("entry_active", false)):
 		return null
 	var topology := CutTopology.new()
@@ -4577,8 +4655,10 @@ func prepare_cut_topology() -> CutTopology:
 	topology.tags = _tags
 	topology.neighbors = _fine_neighbors
 	topology.support_witnesses = _series_support_witnesses
+	topology.compact = low_performance_model
+	topology.break_compact_armor = break_compact_armor
 	topology.reinforced = _reinforced_cells
-	if not _reinforced_cells.is_empty():
+	if low_performance_model or not _reinforced_cells.is_empty():
 		topology.wear = _reinforced_wear.duplicate()
 	topology.dimensions = _dimensions
 	topology.part_ids = _part_ids

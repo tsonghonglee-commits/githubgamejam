@@ -5,12 +5,13 @@ static var _candidates: Dictionary = {}
 const BODY_LOW := Vector3(0,0.90,-0.55)
 const BODY_HIGH := Vector3(0,1.65,-0.55)
 
-static func prepare(enemy, layout: Dictionary) -> void:
+static func prepare(enemy, layout: Dictionary) -> String:
 	var kind: String = enemy.enemy_kind
-	if _candidates.has(kind): return
+	var key: String = enemy._model_template_key(kind,int(enemy.construct_variant),enemy.low_performance_model)
+	if _candidates.has(key): return key
 	# A first actor may already be damaged when it begins its attack. Always
 	# derive the shared candidate list from the complete immutable template.
-	var template: Dictionary = enemy._body_templates[enemy._model_template_key(kind,int(enemy.construct_variant))]
+	var template: Dictionary = enemy._body_templates[key]
 	var live: PackedInt32Array = template.live
 	var parts: PackedByteArray = template.parts
 	var points: PackedVector3Array = template.points
@@ -30,11 +31,11 @@ static func prepare(enemy, layout: Dictionary) -> void:
 				bounds = AABB(point,Vector3.ZERO) if indices.is_empty() else bounds.expand(point)
 				indices.append(index)
 		candidates.append({"part":int(weapon.part),"indices":indices,"tip":b,"bounds":bounds})
-	_candidates[kind] = candidates
+	_candidates[key] = candidates
+	return key
 
 static func surviving_tip(enemy, layout: Dictionary, part: int) -> Dictionary:
-	prepare(enemy,layout)
-	for weapon: Dictionary in _candidates.get(str(enemy.enemy_kind),[]):
+	for weapon: Dictionary in _candidates[prepare(enemy,layout)]:
 		if int(weapon.part) != part: continue
 		var best := -1
 		var distance := INF
@@ -54,8 +55,7 @@ static func reset(enemy) -> void:
 	enemy.set_meta("series_weapon_previous",{})
 
 static func weapon_candidates(enemy, layout: Dictionary) -> Array[Dictionary]:
-	prepare(enemy,layout)
-	var candidates: Array[Dictionary] = _candidates[str(enemy.enemy_kind)]
+	var candidates: Array[Dictionary] = _candidates[prepare(enemy,layout)]
 	if str(enemy.enemy_kind) != "sea_crab": return candidates
 	var active_part := 1 if int(enemy.get_meta("series_attack_variant",0))%2 == 0 else 2
 	var active: Array[Dictionary] = []

@@ -72,12 +72,16 @@ static func emitters(kind: String) -> Array[Dictionary]:
 	return result
 
 static func emitter_intact(enemy, part: int) -> bool:
+	var padding := float(enemy._cell) * 0.5 if enemy.low_performance_model else 0.0
 	for item: Dictionary in emitters(enemy.enemy_kind):
 		if int(item.part) != part: continue
 		var target: Vector3 = item.point
 		var radius: float = float(item.get("radius",0.18))
 		for index: int in enemy._live_indices:
-			if enemy._voxels[index] > 0 and enemy._part_ids[index] == part and enemy._cell_points[index].distance_squared_to(target) < radius*radius: return true
+			if enemy._voxels[index] == 0 or enemy._part_ids[index] != part: continue
+			var delta: Vector3 = Vector3(enemy._cell_points[index]) - target
+			if padding > 0.0: delta = (delta.abs() - Vector3.ONE * padding).max(Vector3.ZERO)
+			if delta.length_squared() < radius * radius: return true
 	return false
 
 static func sample_entry(kind: String, p: float, lane: int = 0) -> Dictionary:

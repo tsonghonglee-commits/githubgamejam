@@ -7,12 +7,12 @@ const WEAPONS := [
 		"face":Color(0.62,0.67,0.70),"bevel":Color(0.84,0.90,0.93),"spine":Color(0.12,0.15,0.17),
 		"sheath":Color(0.13,0.024,0.020),"wrap":Color(0.074,0.088,0.091),"fittings":Color(0.48,0.25,0.105),
 		"edge":Color(0.35,0.68,0.75)},
-	{"id":"dual","name":"双手剑","description":"左右独立出剑，合键交叉架刀","price":160,"color":Color("91c7e6"),
+	{"id":"dual","name":"双手剑","description":"长按拖动双剑合击，合键交叉架刀","price":160,"color":Color("91c7e6"),
 		"controls":["左键出左剑，右键出右剑","单键长按拖切，双键交叉格挡"],
 		"touch_controls":["点按左剑或右剑，长按并拖动可斩切","双剑同时按下，或按住格挡"],
 		"face":Color("9aa7b4"),"bevel":Color("edf0e8"),"spine":Color("252e36"),"sheath":Color("263139"),
 		"wrap":Color("303434"),"fittings":Color("566e80"),"edge":Color("b7e5f5")},
-	{"id":"long","name":"长刃太刀","description":"超长刀身，大幅拔刀与自由斩切","price":260,"color":Color("afc9df"),
+	{"id":"long","name":"长刃太刀","description":"长刃拔刀斩，轻击更能切入装甲","price":260,"color":Color("afc9df"),
 		"controls":["左键拔刀，长按拖动长刃","右键架刀，精准弹反可提速"],
 		"touch_controls":["点按普攻，按住斩击可拖动长刃","按住振刀挡一击，精准弹反可提速"],
 		"face":Color("758795"),"bevel":Color("e4edf3"),"spine":Color("26313b"),"sheath":Color("22262e"),
@@ -40,14 +40,12 @@ const SKINS := [
 	{"id":"bridge","family":"heavy","name":"桥梁断刃","short_name":"断桥","description":"铆接桥梁钢板，蓄力时逐段压紧","price":175,"color":Color("edac62"),
 		"face":Color("7d8889"),"bevel":Color("d9e0d5"),"spine":Color("414b50"),"sheath":Color("42362d"),
 		"wrap":Color("3f3430"),"fittings":Color("bc8249"),"edge":Color("edac62")},
-	{"id":"vermilion","family":"factory","name":"朱棱","short_name":"朱棱","description":"铜骨铆接护手，赤漆多棱鞘与外露护条","price":120,"color":Color("e76850"),
-		"face":Color(0.56,0.22,0.16),"bevel":Color(1.0,0.68,0.44),"spine":Color(0.20,0.045,0.04),
-		"sheath":Color(0.25,0.027,0.031),"wrap":Color(0.18,0.036,0.041),"fittings":Color(0.72,0.39,0.13),
-		"edge":Color(1.0,0.42,0.20)},
-	{"id":"frost","family":"factory","name":"霜脊","short_name":"霜脊","description":"冰白阶梯刃脊，深蓝开窗刀鞘","price":260,"color":Color("79c6fa"),
-		"face":Color(0.31,0.54,0.77),"bevel":Color(0.74,0.92,1.0),"spine":Color(0.055,0.10,0.23),
-		"sheath":Color(0.038,0.10,0.21),"wrap":Color(0.053,0.12,0.19),"fittings":Color(0.55,0.65,0.76),
-		"edge":Color(0.36,0.70,1.0)},
+	{"id":"vermilion","family":"factory","name":"霜银","short_name":"霜银","description":"银白长剑，蓝色护手与深蓝刀鞘","price":120,"color":Color("a598f0"),
+		"face":Color("b8bfd1"),"bevel":Color("e1e7f5"),"spine":Color("8b95ae"),
+		"sheath":Color("18254b"),"wrap":Color("24365d"),"fittings":Color("5146a2"),"edge":Color("9ab7ed")},
+	{"id":"frost","family":"factory","name":"金冠","short_name":"金冠","description":"银白长剑，金色护手与深蓝握柄","price":260,"color":Color("dfb968"),
+		"face":Color("c4cbd8"),"bevel":Color("f0eff0"),"spine":Color("929cb4"),
+		"sheath":Color("19284c"),"wrap":Color("214182"),"fittings":Color("d7ad55"),"edge":Color("ffd878")},
 ]
 
 const SAVE_PATH := "user://weapon_shop.cfg"
@@ -226,4 +224,7 @@ func _save(balance: int, unlocked: Array[String], weapon: String, skins: Array[S
 	var temporary := _path+".tmp"
 	var error := save.save(temporary)
 	if error != OK: return error
-	return DirAccess.rename_absolute(ProjectSettings.globalize_path(temporary),ProjectSettings.globalize_path(_path))
+	error = DirAccess.rename_absolute(ProjectSettings.globalize_path(temporary),ProjectSettings.globalize_path(_path))
+	if error == OK and OS.has_feature("web"):
+		JavaScriptBridge.force_fs_sync()
+	return error

@@ -2,7 +2,13 @@
 
 使用 **Godot 4.7.2 stable / GDScript** 制作的 Game Off 2026 参赛项目。
 当前方向为 **3D 第一人称自动奔跑 + 太刀斩击**。玩家固定横向位置、无法换道，迎击四条敌人跑道与三条仅供飞行怪使用的天空道；包含四档速度、振刀加速、慢动作轨迹斩击和关键部位体素切断。
-当前 **v0.14.16** 的「斬」字在长斩单次切除达到 230 格时触发，每次进入斩击模式最多一次。[Windows 试玩包](builds/Slay-the-highway-v0.14.16-Windows.zip)
+当前 **v0.14.19 音频更新**为开屏、标题和五个敌方主题加入 12 首 Ogg Vorbis 配乐，普通战和 Boss 战使用各自的曲目。新增弹体、受击预警和菜单音效。游戏首次启动默认英语。[itch.io 网页试玩](https://tsonglee.itch.io/slay-the-highway) · [音频鸣谢](assets/audio/music_20261128/CREDITS.txt)
+
+历史 **v0.14.18** 使用新版 Logo 和黑白红标题界面，加入滚动数码边栏、扫描线和升腾的体素火星。[Windows 试玩包](builds/Slay-the-highway-v0.14.18-Windows.zip)
+
+历史 **v0.14.17** 接入整套定制音效，循环挥剑声随手速调整音高与滤波。[Windows 试玩包](builds/Slay-the-highway-v0.14.17-Windows.zip)
+
+历史 **v0.14.16** 的「斬」字在长斩单次切除达到 230 格时触发，每次进入斩击模式最多一次。[Windows 试玩包](builds/Slay-the-highway-v0.14.16-Windows.zip)
 
 历史 **v0.14.15** 加强「斬」字的冲入与停留。重做新手教程，用实际刀鞘红灯、动作验收和连贯实练引导轻击、长斩、弹反与速度管理。[Windows 试玩包](builds/Slay-the-highway-v0.14.15-Windows.zip)
 
@@ -175,7 +181,7 @@ v0.7.2 已通过 Check 与 126 项行为检查；96 个重型首轻击样本均�
 - 赛事：[Game Off 2026](https://itch.io/jam/game-off-2026)
 - 主题：**SHIFT**
 - 源码：[tsonghonglee-commits/githubgamejam](https://github.com/tsonghonglee-commits/githubgamejam)（公开仓库）
-- 游戏页面：待创建 itch.io 项目后补充
+- 游戏页面：[Slay the highway](https://tsonglee.itch.io/slay-the-highway)
 - 截止：**2026-12-01 13:37 PST = 2026-12-02 05:37 北京时间**
 
 ## 打开项目

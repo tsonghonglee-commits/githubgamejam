@@ -2,8 +2,10 @@ extends RefCounted
 
 const Interface = preload("res://scripts/game_locale_ui.gd")
 const Content = preload("res://scripts/game_locale_content.gd")
-const JAPANESE_FONT := preload("res://assets/fonts/SlayUI-Japanese.otf")
-const KOREAN_FONT := preload("res://assets/fonts/SlayUI-Korean.otf")
+const LATIN_FONT := preload("res://assets/fonts/SlayPixel-Latin.otf")
+const CHINESE_FONT := preload("res://assets/fonts/SlayPixel-Chinese.otf")
+const JAPANESE_FONT := preload("res://assets/fonts/SlayPixel-Japanese.otf")
+const KOREAN_FONT := preload("res://assets/fonts/SlayPixel-Korean.otf")
 
 const DEFAULT := "en"
 const LANGUAGES := ["en","zh_CN","fr","ru","ja","ko"]
@@ -19,9 +21,10 @@ static func set_language(language: String) -> void:
 
 static func ui_font(language: String) -> Font:
 	match language:
+		"zh_CN": return CHINESE_FONT
 		"ja": return JAPANESE_FONT
 		"ko": return KOREAN_FONT
-	return ThemeDB.fallback_font
+	return LATIN_FONT
 
 
 static func text(source: String) -> String:
