@@ -340,14 +340,17 @@ func play_event(kind: String, intensity: float = 1.0) -> void:
 
 
 func _setup_held_loop() -> void:
-	_held_bus = "SwordMotion_%d" % get_instance_id()
-	AudioServer.add_bus()
-	var bus_index := AudioServer.bus_count - 1
-	AudioServer.set_bus_name(bus_index, _held_bus)
-	AudioServer.set_bus_send(bus_index, "Master")
-	_held_filter = AudioEffectLowPassFilter.new()
-	_held_filter.cutoff_hz = 1800.0
-	AudioServer.add_bus_effect(bus_index, _held_filter)
+	# On Web, adding this bus disconnects the sample mixer from Master.
+	# The Web sample mixer does not apply bus effects either.
+	if not OS.has_feature("web"):
+		_held_bus = "SwordMotion_%d" % get_instance_id()
+		AudioServer.add_bus()
+		var bus_index := AudioServer.bus_count - 1
+		AudioServer.set_bus_name(bus_index, _held_bus)
+		AudioServer.set_bus_send(bus_index, "Master")
+		_held_filter = AudioEffectLowPassFilter.new()
+		_held_filter.cutoff_hz = 1800.0
+		AudioServer.add_bus_effect(bus_index, _held_filter)
 	_held_player = AudioStreamPlayer.new()
 	_held_player.name = "HeldSwordLoop"
 	var stream := SWORD_LOOP.duplicate() as AudioStreamWAV
@@ -355,7 +358,8 @@ func _setup_held_loop() -> void:
 	stream.loop_begin = 0
 	stream.loop_end = roundi(stream.get_length() * stream.mix_rate)
 	_held_player.stream = stream
-	_held_player.bus = _held_bus
+	if _held_filter != null:
+		_held_player.bus = _held_bus
 	_held_player.volume_db = -80.0
 	add_child(_held_player)
 
@@ -385,7 +389,8 @@ func _update_held_loop(real_dt: float) -> void:
 	var target := 0.30 * sqrt(speed) if speed > 0.015 else 0.0
 	_held_gain = lerpf(_held_gain, target, 1.0 - exp(-real_dt * (24.0 if target > _held_gain else 20.0)))
 	_held_player.pitch_scale = lerpf(0.82, 1.18, _held_speed)
-	_held_filter.cutoff_hz = lerpf(1800.0, 14000.0, _held_speed)
+	if _held_filter != null:
+		_held_filter.cutoff_hz = lerpf(1800.0, 14000.0, _held_speed)
 	_held_player.volume_db = linear_to_db(maxf(_held_gain, 0.00001)) + RECORDED_GAIN_DB - 7.0 * clampf(_contact_duck / 0.09, 0.0, 1.0)
 	if _held_gain > 0.001 and not _held_player.playing:
 		_held_player.play()
