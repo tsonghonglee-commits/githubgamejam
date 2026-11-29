@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Editor', 'Run', 'Check', 'Verify', 'ExportWindows', 'ExportWeb', 'ExportAndroid')]
-    [string]$Task = 'Editor'
+    [string]$Task = 'Editor',
+    [string]$WebOutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,8 +67,14 @@ switch ($Task) {
         Invoke-GodotChecked -EngineArguments @('--headless', '--path', $projectRoot, '--script', 'res://tools/prototype_verify.gd', '--', '--verify-prototype')
     }
     'ExportWeb' {
-        New-Item -ItemType Directory -Path (Join-Path $projectRoot 'builds/web') -Force | Out-Null
-        Invoke-GodotChecked -EngineArguments @('--headless', '--path', $projectRoot, '--export-release', 'Web')
+        if (-not $WebOutputDirectory) { $WebOutputDirectory = Join-Path $projectRoot 'builds/web' }
+        $webOutput = [IO.Path]::GetFullPath($WebOutputDirectory)
+        $webMusicOutput = Join-Path $webOutput 'music'
+        $audioSource = Join-Path $projectRoot 'assets/audio'
+        New-Item -ItemType Directory -Path $webMusicOutput -Force | Out-Null
+        Invoke-GodotChecked -EngineArguments @('--headless', '--path', $projectRoot, '--export-release', 'Web', (Join-Path $webOutput 'index.html'))
+        Copy-Item -LiteralPath (Join-Path $audioSource 'web_music.js') -Destination $webOutput
+        Copy-Item -Path (Join-Path $audioSource 'music_20261128/*.ogg') -Destination $webMusicOutput
     }
     'ExportAndroid' {
         New-Item -ItemType Directory -Path (Join-Path $projectRoot 'builds/android') -Force | Out-Null

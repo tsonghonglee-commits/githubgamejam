@@ -62,6 +62,7 @@ var _music_levels: Array[float] = [0.0, 0.0]
 var _music_track := ""
 var _music_current := -1
 var _music_paused := false
+var _web_music: JavaScriptObject
 var _threat_player: AudioStreamPlayer
 var _threat_gain := 0.0
 var _threat_target := 0.0
@@ -77,11 +78,16 @@ func _ready() -> void:
 		_players.append(player)
 	_setup_runner_layers()
 	_setup_held_loop()
-	for index in range(2):
-		var player := AudioStreamPlayer.new()
-		player.name = "Music%s" % index
-		add_child(player)
-		_music.append(player)
+	if OS.has_feature("web"):
+		var web_music := JavaScriptBridge.get_interface("SlayWebMusic")
+		if web_music != null:
+			_web_music = web_music.create()
+	if _web_music == null:
+		for index in range(2):
+			var player := AudioStreamPlayer.new()
+			player.name = "Music%s" % index
+			add_child(player)
+			_music.append(player)
 	_threat_player = AudioStreamPlayer.new()
 	_threat_player.name = "ThreatWarning"
 	var warning := THREAT_LOOP.duplicate() as AudioStreamWAV
@@ -106,6 +112,12 @@ func _process(delta: float) -> void:
 
 
 func set_music(track: String, paused: bool = false) -> void:
+	if _web_music != null:
+		if track != _music_track or paused != _music_paused:
+			_music_track = track
+			_music_paused = paused
+			_web_music.select(track, paused)
+		return
 	if _music.is_empty():
 		return
 	if track != _music_track:
@@ -130,6 +142,10 @@ func set_music(track: String, paused: bool = false) -> void:
 
 
 func _update_music(real_dt: float) -> void:
+	if _web_music != null:
+		var volume := 0.0 if AudioServer.is_bus_mute(0) else db_to_linear(AudioServer.get_bus_volume_db(0))
+		_web_music.update(real_dt, volume)
+		return
 	if _music_paused:
 		return
 	for index in range(_music.size()):
@@ -163,6 +179,9 @@ func _update_threat(real_dt: float) -> void:
 
 
 func _exit_tree() -> void:
+	if _web_music != null:
+		_web_music.dispose()
+		_web_music = null
 	for player in _music:
 		player.stop()
 		player.stream = null

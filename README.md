@@ -320,7 +320,7 @@ v0.2 已完成 Windows release 导出和独立包启动检查，试玩包为 `bu
 
 Web 使用单线程。需要时先在 Godot 的“编辑器 → 管理导出模板”安装 **4.7.2** 对应模板。
 三个预设已明确列入主场景、图标及全部原型脚本，共 14 项运行资源；v0.9.1 Windows 实际 PCK 的 14 项均已核对可加载，不代表 Web / Android 已导出运行。以后添加独立资源或脚本时，在各预设的“资源”页补选，并启动导出包核对依赖完整性。
-上传 itch.io 时将 Web 导出目录内的全部文件压缩为 ZIP，确保 `index.html` 位于 ZIP 根目录。
+用 `tools/godot.ps1 -Task ExportWeb` 导出 itch.io 网页版，脚本会将播放器和 `music/` 一并放入导出目录。将该目录的全部内容压缩为 ZIP，确保 `index.html` 位于 ZIP 根目录。
 Windows 包也需要包含同目录的 `.pck` 文件，不能只发 `.exe`。
 
 ## Android 触屏试玩（v0.4.1）
